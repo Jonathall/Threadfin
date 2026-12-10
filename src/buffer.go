@@ -48,12 +48,6 @@ func getActiveClientCount() (count int) {
 				playlist.Clients[clientID] = client
 				BufferInformation.Store(key, playlist)
 			}
-			if client.Connection > 1 {
-				fmt.Printf("Client ID %d has suspiciously high connections: %d. Resetting to 1.\n", clientID, client.Connection)
-				client.Connection = 1
-				playlist.Clients[clientID] = client
-				BufferInformation.Store(key, playlist)
-			}
 			count += client.Connection
 		}
 
