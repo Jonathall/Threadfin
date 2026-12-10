@@ -401,6 +401,15 @@ func bufferingStream(playlistID string, streamingURL string, backupStream1 *Back
 							return
 						}
 
+					} else {
+
+						// BufferClients entry is gone while this handler is still
+						// waiting for the first segment: the stream state is
+						// desynchronized. Release the tuner slot instead of
+						// spinning here forever.
+						killClientConnection(streamID, playlistID, false)
+						return
+
 					}
 
 					continue
@@ -433,6 +442,10 @@ func bufferingStream(playlistID string, streamingURL string, backupStream1 *Back
 
 							} else {
 
+								// BufferClients entry disappeared under a live
+								// handler: release this client and its tuner
+								// slot instead of leaking the stream entry.
+								killClientConnection(streamID, playlistID, false)
 								return
 
 							}
@@ -464,6 +477,7 @@ func bufferingStream(playlistID string, streamingURL string, backupStream1 *Back
 						if err != nil {
 							debug = fmt.Sprintf("Buffer Open (%s)", fileName)
 							showDebug(debug, 2)
+							killClientConnection(streamID, playlistID, false)
 							return
 						}
 						defer file.Close()
@@ -500,6 +514,12 @@ func bufferingStream(playlistID string, streamingURL string, backupStream1 *Back
 									   w.Header().Set("Pragma", "no-cache")
 									   w.Header().Set("transferMode.dlna.org", "Streaming")
 									*/
+
+									// Bound every write: a client that vanished without
+									// closing the connection (TV off, half-open TCP)
+									// must not block this handler forever, which would
+									// leak the stream entry and its tuner slot.
+									_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 
 									_, err := w.Write(buffer)
 
@@ -661,6 +681,24 @@ func killClientConnection(streamID int, playlistID string, force bool) {
 				if len(playlist.Streams) > 0 {
 					showInfo(fmt.Sprintf("Streaming Status: Playlist: %s - Tuner: %d / %d", playlist.PlaylistName, len(playlist.Streams), playlist.Tuner))
 				}
+			} else {
+
+				// The BufferClients entry is already gone, so nothing is
+				// consuming this stream anymore. Previously this case did
+				// nothing at all, which leaked the stream entry forever:
+				// it kept counting against the playlist tuner limit
+				// ("No new connections available") until a restart.
+				// Remove the stream and client entries so the slot is freed.
+				delete(playlist.Streams, streamID)
+				delete(playlist.Clients, streamID)
+
+				if len(playlist.Streams) == 0 {
+					BufferInformation.Delete(playlistID)
+				} else {
+					BufferInformation.Store(playlistID, playlist)
+				}
+
+				showInfo(fmt.Sprintf("Streaming Status: Playlist: %s - Tuner: %d / %d", playlist.PlaylistName, len(playlist.Streams), playlist.Tuner))
 			}
 		}
 	}
