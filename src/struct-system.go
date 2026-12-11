@@ -77,7 +77,6 @@ type SystemStruct struct {
 	Name                   string
 	OS                     string
 	ScanInProgress         int
-	TimeForAutoUpdate      string
 
 	Notification map[string]Notification
 
@@ -92,15 +91,8 @@ type SystemStruct struct {
 	GitHub struct {
 		Branch  string
 		Repo    string
-		Update  bool
 		User    string
 		TagName string
-	}
-
-	Update struct {
-		Git    string
-		Name   string
-		Github string
 	}
 
 	URLBase string
@@ -109,17 +101,6 @@ type SystemStruct struct {
 	WEB     struct {
 		Menu []string
 	}
-}
-
-// GitStruct : Updateinformationen von GitHub
-type GitStruct struct {
-	Filename string `json:"filename"`
-	Version  string `json:"version"`
-}
-
-type GithubReleaseInfo struct {
-	TagName    string `json:"tag_name"`
-	Prerelease bool   `json:"prerelease"`
 }
 
 // DataStruct : Alle Daten werden hier abgelegt. (Lineup, XMLTV)

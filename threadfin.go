@@ -22,20 +22,18 @@ import (
 type GitHubStruct struct {
 	Branch  string
 	Repo    string
-	Update  bool
 	User    string
 	TagName string
 }
 
 // GitHub : GitHub Account
 // If you want to fork this project, enter your Github account here. This prevents a newer version of Threadfin from updating your version.
-var GitHub = GitHubStruct{Branch: "Main", User: "Threadfin", Repo: "Threadfin", Update: false}
+var GitHub = GitHubStruct{Branch: "Main", User: "Threadfin", Repo: "Threadfin"}
 
 /*
 	Branch: GitHub Branch
 	User: 	GitHub Username
 	Repo: 	GitHub Repository
-	Update: Automatic updates from the GitHub repository [true|false]
 */
 
 // Name : Programmname
@@ -193,11 +191,6 @@ func main() {
 	if err != nil {
 		src.ShowError(err, 0)
 		os.Exit(0)
-	}
-
-	err = src.BinaryUpdate()
-	if err != nil {
-		src.ShowError(err, 0)
 	}
 
 	err = src.StartSystem(false)

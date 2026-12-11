@@ -74,6 +74,11 @@ type ThisStream struct {
 	OldSegments []string
 
 	ClientID string
+
+	// Generation distinguishes incarnations of a recycled streamID
+	// (M13): monotone, never reused, checked before any mutation made
+	// on behalf of a specific incarnation.
+	Generation uint64
 }
 
 // Segment : URL Segmente (HLS / M3U8)

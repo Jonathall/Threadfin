@@ -5,31 +5,56 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"strconv"
 )
 
 func makeInteraceFromHDHR(content []byte, playlistName, id string) (channels []interface{}, err error) {
 
+	channels = make([]interface{}, 0)
+
 	var hdhrData []interface{}
 
 	err = json.Unmarshal(content, &hdhrData)
-	if err == nil {
+	if err != nil {
+		return channels, err
+	}
 
-		for _, d := range hdhrData {
+	for _, d := range hdhrData {
 
-			var channel = make(map[string]string)
-			var data = d.(map[string]interface{})
-
-			channel["group-title"] = playlistName
-			channel["name"] = data["GuideName"].(string)
-			channel["tvg-id"] = data["GuideName"].(string)
-			channel["url"] = data["URL"].(string)
-			channel["ID-"+id] = data["GuideNumber"].(string)
-			channel["_uuid.key"] = "ID-" + id
-			channel["_values"] = playlistName + " " + channel["name"]
-
-			channels = append(channels, channel)
-
+		// A malformed entry (non-object, missing fields, numeric
+		// GuideNumber) must skip that channel, never panic the
+		// process from a maintenance goroutine.
+		data, ok := d.(map[string]interface{})
+		if !ok {
+			showInfo("HDHR:Skipping non-object lineup entry from " + playlistName)
+			continue
 		}
+
+		name, _ := data["GuideName"].(string)
+		url, _ := data["URL"].(string)
+		if len(name) == 0 || len(url) == 0 {
+			showInfo("HDHR:Skipping lineup entry without GuideName/URL from " + playlistName)
+			continue
+		}
+
+		var guideNumber string
+		switch v := data["GuideNumber"].(type) {
+		case string:
+			guideNumber = v
+		case float64:
+			guideNumber = strconv.FormatFloat(v, 'f', -1, 64)
+		}
+
+		var channel = make(map[string]string)
+		channel["group-title"] = playlistName
+		channel["name"] = name
+		channel["tvg-id"] = name
+		channel["url"] = url
+		channel["ID-"+id] = guideNumber
+		channel["_uuid.key"] = "ID-" + id
+		channel["_values"] = playlistName + " " + name
+
+		channels = append(channels, channel)
 
 	}
 
@@ -104,7 +129,7 @@ func getLineupStatus() (jsonContent []byte, err error) {
 
 func getLineup() (jsonContent []byte, err error) {
 
-	var lineup Lineup
+	var lineup = make(Lineup, 0)
 
 	switch Settings.EpgSource {
 
@@ -129,7 +154,11 @@ func getLineup() (jsonContent []byte, err error) {
 					ShowError(err, 0)
 				}
 
-				stream.GuideNumber = guideNumber
+				// Keep the fallback number when pms.json is
+				// unreadable instead of blanking every channel.
+				if len(guideNumber) > 0 {
+					stream.GuideNumber = guideNumber
+				}
 
 			default:
 				stream.GuideNumber = m3uChannel.UUIDValue
@@ -194,7 +223,9 @@ func getGuideNumberPMS(channelName string) (pmsID string, err error) {
 		}
 
 		for key, value := range pms {
-			Data.Cache.PMS[key] = value.(string)
+			if str, ok := value.(string); ok {
+				Data.Cache.PMS[key] = str
+			}
 		}
 
 	}

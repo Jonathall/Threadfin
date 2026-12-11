@@ -1,6 +1,9 @@
 package src
 
-import "encoding/xml"
+import (
+	"encoding/xml"
+	"time"
+)
 
 // XMLTV : XMLTV Datei
 type XMLTV struct {
@@ -10,6 +13,14 @@ type XMLTV struct {
 
 	Channel []*Channel `xml:"channel"`
 	Program []*Program `xml:"programme"`
+
+	// programsByChannel indexes Program by channel ID, built once when a
+	// provider file is parsed and cached (see buildProgramIndex). The
+	// cache fields record the source file identity so a changed file is
+	// re-parsed instead of serving a stale parse under the same path.
+	programsByChannel map[string][]*Program
+	cacheModTime      time.Time
+	cacheSize         int64
 }
 
 // Channel : Kanäle
@@ -18,8 +29,8 @@ type Channel struct {
 	ID          string        `xml:"id,attr"`
 	DisplayName []DisplayName `xml:"display-name"`
 	Icon        Icon          `xml:"icon"`
-	Live        bool          `xml:"live"`
-	Active      bool          `xml:"active"`
+	Live        bool          `xml:"live,omitempty"`
+	Active      bool          `xml:"active,omitempty"`
 }
 
 // DisplayName : Kanalname
@@ -52,6 +63,9 @@ type Program struct {
 	Language        []*Language      `xml:"language"`
 	Video           Video            `xml:"video"`
 	Date            string           `xml:"date"`
+	Length          *Length          `xml:"length,omitempty"`
+	Audio           *Audio           `xml:"audio,omitempty"`
+	Subtitles       []*Subtitles     `xml:"subtitles,omitempty"`
 	PreviouslyShown *PreviouslyShown `xml:"previously-shown"`
 	New             *New             `xml:"new"`
 	Live            *Live            `xml:"live"`
@@ -176,4 +190,22 @@ type New struct {
 // Live : Sendung als Liveübertragung deklarieren
 type Live struct {
 	Value string `xml:",chardata"`
+}
+
+// Length : Programmlänge
+type Length struct {
+	Units string `xml:"units,attr,omitempty"`
+	Value string `xml:",chardata"`
+}
+
+// Audio : Audioparameter
+type Audio struct {
+	Present string `xml:"present,omitempty"`
+	Stereo  string `xml:"stereo,omitempty"`
+}
+
+// Subtitles : Untertitel
+type Subtitles struct {
+	Type     string `xml:"type,attr,omitempty"`
+	Language string `xml:"language,omitempty"`
 }

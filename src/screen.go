@@ -200,14 +200,10 @@ func logCleanUp() {
 	WebScreenLog.Warnings = 0
 	WebScreenLog.Errors = 0
 
-	if len(logs) > logEntriesRAM {
-
-		var tmp = make([]string, 0)
-		for i := len(logs) - logEntriesRAM; i < logEntriesRAM; i++ {
-			tmp = append(tmp, logs[i])
-		}
-
-		logs = tmp
+	// logEntriesRAM <= 0 means "keep everything"; trimming to zero
+	// entries on every line would silently wipe the log.
+	if logEntriesRAM > 0 && len(logs) > logEntriesRAM {
+		logs = append(make([]string, 0, logEntriesRAM), logs[len(logs)-logEntriesRAM:]...)
 	}
 
 	for _, log := range logs {

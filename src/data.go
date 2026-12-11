@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,19 +44,35 @@ func updateServerSettings(request RequestStruct) (settings SettingsStruct, err e
 				// Leerzeichen aus den Werten entfernen und Formatierung der Uhrzeit überprüfen (0000 - 2359)
 				var newUpdateTimes = make([]string, 0)
 
-				for _, v := range value.([]interface{}) {
+				times, ok := value.([]interface{})
+				if !ok {
+					err = fmt.Errorf("update: expected a list of times")
+					ShowError(err, 1012)
+					return Settings, err
+				}
 
-					v = strings.Replace(v.(string), " ", "", -1)
+				for _, v := range times {
 
-					_, err := time.Parse("1504", v.(string))
+					str, ok := v.(string)
+					if !ok {
+						err = fmt.Errorf("update: expected time strings")
+						ShowError(err, 1012)
+						return Settings, err
+					}
+
+					str = strings.Replace(str, " ", "", -1)
+
+					_, err := time.Parse("1504", str)
 					if err != nil {
 						ShowError(err, 1012)
 						return Settings, err
 					}
 
-					newUpdateTimes = append(newUpdateTimes, v.(string))
+					newUpdateTimes = append(newUpdateTimes, str)
 
 				}
+
+				newUpdateTimes = dedupeSchedules(newUpdateTimes)
 
 				if len(newUpdateTimes) == 0 {
 					//newUpdateTimes = append(newUpdateTimes, "0000")
@@ -71,39 +88,58 @@ func updateServerSettings(request RequestStruct) (settings SettingsStruct, err e
 				createXEPGFiles = true
 
 			case "backup.path":
-				value = strings.TrimRight(value.(string), string(os.PathSeparator)) + string(os.PathSeparator)
-				err = checkFolder(value.(string))
-				if err == nil {
-
-					err = checkFilePermission(value.(string))
-					if err != nil {
-						return
-					}
-
+				str, ok := value.(string)
+				if !ok || len(strings.TrimSpace(str)) == 0 {
+					err = fmt.Errorf("backup.path: expected a non-empty path")
+					return Settings, err
 				}
-
+				value = strings.TrimRight(str, string(os.PathSeparator)) + string(os.PathSeparator)
+				if filepath.Clean(value.(string)) == filepath.Dir(filepath.Clean(value.(string))) {
+					err = fmt.Errorf("backup.path %s is a filesystem root", value)
+					return Settings, err
+				}
+				if pathsOverlap(value.(string), Settings.TempPath) {
+					err = fmt.Errorf("backup.path %s overlaps temp.path %s", value, Settings.TempPath)
+					return Settings, err
+				}
+				err = checkFolder(value.(string))
+				if err != nil {
+					return
+				}
+				err = checkFilePermission(value.(string))
 				if err != nil {
 					return
 				}
 
 			case "temp.path":
-				value = strings.TrimRight(value.(string), string(os.PathSeparator)) + string(os.PathSeparator)
-				err = checkFolder(value.(string))
-				if err == nil {
-
-					err = checkFilePermission(value.(string))
-					if err != nil {
-						return
-					}
-
+				str, ok := value.(string)
+				if !ok {
+					err = fmt.Errorf("temp.path: expected a path")
+					return Settings, err
 				}
-
+				value = strings.TrimRight(str, string(os.PathSeparator)) + string(os.PathSeparator)
+				// Refuse a temp folder overlapping config/data/backup:
+				// its instance subfolder is wiped recursively (M34).
+				err = validateTempPath(value.(string))
+				if err != nil {
+					ShowError(err, 0)
+					return Settings, err
+				}
+				err = checkFolder(value.(string))
+				if err != nil {
+					return
+				}
+				err = checkFilePermission(value.(string))
 				if err != nil {
 					return
 				}
 
 			case "ffmpeg.path", "vlc.path":
-				var path = value.(string)
+				path, ok := value.(string)
+				if !ok {
+					err = fmt.Errorf("%s: expected a path", key)
+					return Settings, err
+				}
 				if len(path) > 0 {
 
 					err = checkFile(path)
@@ -144,50 +180,53 @@ func updateServerSettings(request RequestStruct) (settings SettingsStruct, err e
 
 	}
 
-	// Einstellungen aktualisieren
-	err = json.Unmarshal([]byte(mapToJSON(oldSettings)), &Settings)
+	// Einstellungen aktualisieren: validate on a candidate copy and only
+	// commit through saveSettings, so a rejected change never leaves the
+	// global Settings mutated in RAM but not on disk (M36).
+	var candidate SettingsStruct
+	err = json.Unmarshal([]byte(mapToJSON(oldSettings)), &candidate)
 	if err != nil {
 		return
 	}
 
-	if Settings.AuthenticationWEB == false {
+	if candidate.AuthenticationWEB == false {
 
-		Settings.AuthenticationAPI = false
-		Settings.AuthenticationM3U = false
-		Settings.AuthenticationPMS = false
-		Settings.AuthenticationWEB = false
-		Settings.AuthenticationXML = false
+		candidate.AuthenticationAPI = false
+		candidate.AuthenticationM3U = false
+		candidate.AuthenticationPMS = false
+		candidate.AuthenticationWEB = false
+		candidate.AuthenticationXML = false
 
 	}
 
 	// Buffer Einstellungen überprüfen
-	if len(Settings.FFmpegOptions) == 0 {
-		Settings.FFmpegOptions = System.FFmpeg.DefaultOptions
+	if len(candidate.FFmpegOptions) == 0 {
+		candidate.FFmpegOptions = System.FFmpeg.DefaultOptions
 	}
 
-	if len(Settings.VLCOptions) == 0 {
-		Settings.VLCOptions = System.VLC.DefaultOptions
+	if len(candidate.VLCOptions) == 0 {
+		candidate.VLCOptions = System.VLC.DefaultOptions
 	}
 
-	switch Settings.Buffer {
+	switch candidate.Buffer {
 
 	case "ffmpeg":
 
-		if len(Settings.FFmpegPath) == 0 {
+		if len(candidate.FFmpegPath) == 0 {
 			err = errors.New(getErrMsg(2020))
 			return
 		}
 
 	case "vlc":
 
-		if len(Settings.VLCPath) == 0 {
+		if len(candidate.VLCPath) == 0 {
 			err = errors.New(getErrMsg(2021))
 			return
 		}
 
 	}
 
-	err = saveSettings(Settings)
+	err = saveSettings(candidate)
 	if err == nil {
 
 		settings = Settings
@@ -205,7 +244,7 @@ func updateServerSettings(request RequestStruct) (settings SettingsStruct, err e
 
 		if cacheImages == true {
 
-			if Settings.EpgSource == "XEPG" && System.ImageCachingInProgress == 0 {
+			if Settings.EpgSource == "XEPG" {
 
 				Data.Cache.Images, err = imgcache.New(System.Folder.ImagesCache, fmt.Sprintf("%s://%s/images/", System.ServerProtocol.WEB, System.Domain), Settings.CacheImages)
 				if err != nil {
@@ -219,22 +258,24 @@ func updateServerSettings(request RequestStruct) (settings SettingsStruct, err e
 					createM3UFile()
 
 				case true:
-					go func() {
+					// Claim before launching so the maintenance purge
+					// cannot delete the cache mid-write (M40).
+					if Data.Cache.Images != nil && claimImageCaching() {
+						go func() {
+							defer releaseImageCaching()
 
-						createXMLTVFile()
-						createM3UFile()
+							createXMLTVFile()
+							createM3UFile()
 
-						System.ImageCachingInProgress = 1
-						showInfo("Image Caching:Images are cached")
+							showInfo("Image Caching:Images are cached")
 
-						Data.Cache.Images.Image.Caching()
-						showInfo("Image Caching:Done")
+							Data.Cache.Images.Image.Caching()
+							showInfo("Image Caching:Done")
 
-						System.ImageCachingInProgress = 0
+							buildXEPG(false)
 
-						buildXEPG(false)
-
-					}()
+						}()
+					}
 
 				}
 
@@ -281,27 +322,50 @@ func saveFiles(request RequestStruct, fileType string) (err error) {
 		indicator = "X"
 	}
 
-	if len(filesMap) == 0 {
+	if filesMap == nil {
 		filesMap = make(map[string]interface{})
 	}
 
+	// Snapshot for rollback: a failure before the settings are saved
+	// must not leave RAM mutated with state disk does not have (M36).
+	var snapshot = jsonToMap(mapToJSON(filesMap))
+	var restoreSnapshot = func() {
+		switch fileType {
+		case "m3u":
+			Settings.Files.M3U = snapshot
+		case "hdhr":
+			Settings.Files.HDHR = snapshot
+		case "xmltv":
+			Settings.Files.XMLTV = snapshot
+		}
+	}
+
 	for dataID, data := range newData {
+
+		dataMap, ok := data.(map[string]interface{})
+		if !ok {
+			restoreSnapshot()
+			return fmt.Errorf("saveFiles: provider entry %s is not an object", dataID)
+		}
 
 		if dataID == "-" {
 
 			// Neue Providerdatei
 			dataID = indicator + randomString(19)
-			data.(map[string]interface{})["new"] = true
-			filesMap[dataID] = data
+			dataMap["new"] = true
+			filesMap[dataID] = dataMap
 
 		} else {
 
-			// Bereits vorhandene Providerdatei
-			for key, value := range data.(map[string]interface{}) {
-
-				var oldData = filesMap[dataID].(map[string]interface{})
+			// Bereits vorhandene Providerdatei. An ID deleted in
+			// another tab is an error, not a panic (M37).
+			oldData, ok := filesMap[dataID].(map[string]interface{})
+			if !ok {
+				restoreSnapshot()
+				return fmt.Errorf("saveFiles: provider %s no longer exists", dataID)
+			}
+			for key, value := range dataMap {
 				oldData[key] = value
-
 			}
 
 		}
@@ -320,30 +384,40 @@ func saveFiles(request RequestStruct, fileType string) (err error) {
 		}
 
 		// Neue Providerdatei
-		if _, ok := data.(map[string]interface{})["new"]; ok {
+		if _, ok := dataMap["new"]; ok {
 
 			reloadData = true
 			err = getProviderData(fileType, dataID)
-			delete(data.(map[string]interface{}), "new")
+			delete(dataMap, "new")
 
 			if err != nil {
-				delete(filesMap, dataID)
-				return
+				restoreSnapshot()
+				return err
 			}
 
 		}
 
-		if _, ok := data.(map[string]interface{})["delete"]; ok {
-
-			deleteLocalProviderFiles(dataID, fileType)
+		// Deletion: remove the entry now, but the local file only after
+		// the settings save succeeded, so a crash or save failure never
+		// leaves settings referencing a vanished provider (M36).
+		var pendingFileRemoval string
+		if _, ok := dataMap["delete"]; ok {
+			pendingFileRemoval = removeProviderEntry(dataID, fileType)
 			reloadData = true
-
 		}
 
 		err = saveSettings(Settings)
 		if err != nil {
-			return
+			restoreSnapshot()
+			return err
 		}
+
+		if len(pendingFileRemoval) > 0 {
+			os.RemoveAll(pendingFileRemoval)
+		}
+
+		// The snapshot for a possible next entry is the state just saved.
+		snapshot = jsonToMap(mapToJSON(filesMap))
 
 		if reloadData == true {
 
@@ -356,7 +430,9 @@ func saveFiles(request RequestStruct, fileType string) (err error) {
 
 		}
 
-		Settings, _ = loadSettings()
+		// No reload of settings.json here: reassigning the global from a
+		// possibly failed load zeroed Settings in RAM (M32). The state
+		// just saved is already the state in RAM.
 
 	}
 
@@ -393,8 +469,10 @@ func updateFile(request RequestStruct, fileType string) (err error) {
 	return
 }
 
-// Providerdaten löschen (WebUI)
-func deleteLocalProviderFiles(dataID, fileType string) {
+// removeProviderEntry removes the provider entry from Settings and
+// returns the local file path to delete once the settings are saved.
+// It returns "" when there is nothing (safe) to remove.
+func removeProviderEntry(dataID, fileType string) string {
 
 	var removeData = make(map[string]interface{})
 	var fileExtension string
@@ -414,12 +492,20 @@ func deleteLocalProviderFiles(dataID, fileType string) {
 		fileExtension = ".xml"
 	}
 
-	if _, ok := removeData[dataID]; ok {
-		delete(removeData, dataID)
-		os.RemoveAll(System.Folder.Data + dataID + fileExtension)
+	if _, ok := removeData[dataID]; !ok {
+		return ""
 	}
 
-	return
+	delete(removeData, dataID)
+
+	// A dataID containing path separators must never turn the file
+	// removal into a traversal outside the data folder.
+	if filepath.Base(dataID) != dataID || strings.Contains(dataID, "..") {
+		ShowError(fmt.Errorf("refusing to delete provider file for unsafe ID %s", dataID), 0)
+		return ""
+	}
+
+	return System.Folder.Data + dataID + fileExtension
 }
 
 // Filtereinstellungen speichern (WebUI)
@@ -427,14 +513,20 @@ func saveFilter(request RequestStruct) (settings SettingsStruct, err error) {
 	var filterMap = make(map[int64]interface{})
 	var newData = make(map[int64]interface{})
 	var defaultFilter FilterStruct
-	var newFilter = false
 
 	defaultFilter.Active = true
 	defaultFilter.CaseSensitive = false
 	defaultFilter.LiveEvent = false
 
 	filterMap = Settings.Filter
+	if filterMap == nil {
+		filterMap = make(map[int64]interface{})
+	}
 	newData = request.Filter
+
+	// Snapshot for rollback on validation/save failure (M36).
+	var snapshot = jsonToMapInt64(mapToJSON(filterMap))
+
 	var createNewID = func() (id int64) {
 
 	newID:
@@ -447,33 +539,37 @@ func saveFilter(request RequestStruct) (settings SettingsStruct, err error) {
 	}
 
 	for dataID, data := range newData {
+
+		dataMap, ok := data.(map[string]interface{})
+		if !ok {
+			Settings.Filter = snapshot
+			return settings, fmt.Errorf("saveFilter: filter %d is not an object", dataID)
+		}
+
 		if dataID == -1 {
 
-			// New Filter
-			newFilter = true
+			// New Filter: store this filter only, not the whole request
+			// (which persisted a bogus "-1" key inside the new filter).
 			dataID = createNewID()
-			filterMap[dataID] = jsonToMap(mapToJSON(newData))
+			filterMap[dataID] = jsonToMap(mapToJSON(dataMap))
 		}
 
 		// Update / delete filters
-		for key, value := range data.(map[string]interface{}) {
+		for key, value := range dataMap {
 
 			// Clear Filters
-			if _, ok := data.(map[string]interface{})["delete"]; ok {
+			if _, ok := dataMap["delete"]; ok {
 				delete(filterMap, dataID)
 				break
 			}
 
-			if filter, ok := data.(map[string]interface{})["filter"].(string); ok {
+			if filter, ok := dataMap["filter"].(string); ok {
 
 				if len(filter) == 0 {
 
 					err = errors.New(getErrMsg(1014))
-					if newFilter {
-						delete(filterMap, dataID)
-					}
-
-					return
+					Settings.Filter = snapshot
+					return settings, err
 				}
 
 			}
@@ -486,13 +582,15 @@ func saveFilter(request RequestStruct) (settings SettingsStruct, err error) {
 
 	}
 
+	Settings.Filter = filterMap
+
 	err = saveSettings(Settings)
 	if err != nil {
-		return
+		Settings.Filter = snapshot
+		return settings, err
 	}
 
 	settings = Settings
-
 
 	err = buildDatabaseDVR()
 	if err != nil {
@@ -504,21 +602,63 @@ func saveFilter(request RequestStruct) (settings SettingsStruct, err error) {
 	return
 }
 
+// validateXEpgMapping refuses a mapping that would wipe an existing
+// one, and entries that are not channel objects (M38). Pure, for tests.
+func validateXEpgMapping(newMapping map[string]interface{}, existingCount int) error {
+	if len(newMapping) == 0 && existingCount > 0 {
+		return fmt.Errorf("refusing to replace %d XEPG channel mappings with an empty mapping", existingCount)
+	}
+	for key, value := range newMapping {
+		if len(key) == 0 {
+			return fmt.Errorf("XEPG mapping contains an empty channel key")
+		}
+		if _, ok := value.(map[string]interface{}); !ok {
+			return fmt.Errorf("XEPG mapping entry %s is not a channel object", key)
+		}
+	}
+	return nil
+}
+
+// xepgRegenPending coalesces mapping saves that arrive while a deferred
+// regeneration is already running, so the last save is never lost (M38).
+var xepgRegenPending bool
+
 // XEPG Mapping speichern
 func saveXEpgMapping(request RequestStruct) (err error) {
 
-	var tmp = Data.XEPG
+	// Validate before touching any state: the previous code unmarshalled
+	// into a throwaway copy (validating nothing, the mapping keys match
+	// no struct field) and wrote the raw request, so an absent/empty
+	// epgMapping wiped xepg.json (M38).
+	existingCount := len(Data.XEPG.Channels)
+	if existingCount == 0 {
+		if onDisk, err := loadJSONFileToMap(System.File.XEPG); err == nil {
+			existingCount = len(onDisk)
+		}
+	}
+
+	err = validateXEpgMapping(request.EpgMapping, existingCount)
+	if err != nil {
+		ShowError(err, 0)
+		return err
+	}
+
+	if request.EpgMapping == nil {
+		request.EpgMapping = make(map[string]interface{})
+	}
+
+	// Keep one backup generation before overwriting the mapping.
+	if current, err := os.ReadFile(System.File.XEPG); err == nil && len(current) > 2 {
+		if err := writeFileAtomic(System.File.XEPG+".bak", current, 0600); err != nil {
+			return err
+		}
+	}
 
 	Data.Cache.StreamingURLS = make(map[string]StreamInfo)
 
 	Data.Cache.Images, err = imgcache.New(System.Folder.ImagesCache, fmt.Sprintf("%s://%s/images/", System.ServerProtocol.WEB, System.Domain), Settings.CacheImages)
 	if err != nil {
 		ShowError(err, 0)
-	}
-
-	err = json.Unmarshal([]byte(mapToJSON(request.EpgMapping)), &tmp)
-	if err != nil {
-		return
 	}
 
 	err = saveMapToJSONFile(System.File.XEPG, request.EpgMapping)
@@ -528,40 +668,43 @@ func saveXEpgMapping(request RequestStruct) (err error) {
 
 	Data.XEPG.Channels = request.EpgMapping
 
-	if System.ScanInProgress == 0 {
-
+	var regenerate = func() {
 		System.ScanInProgress = 1
+		defer func() { System.ScanInProgress = 0 }()
 		createXMLTVFile()
 		createM3UFile()
-		System.ScanInProgress = 0
 		showInfo("XEPG:" + fmt.Sprintf("Ready to use"))
+	}
+
+	if System.ScanInProgress == 0 {
+
+		regenerate()
 
 	} else {
 
 		// Wenn während des erstellen der Datanbank das Mapping erneut gespeichert wird, wird die Datenbank erst später erneut aktualisiert.
+		xepgRegenPending = true
+
+		if System.BackgroundProcess == true {
+			return
+		}
+
+		System.BackgroundProcess = true
+
 		go func() {
 
-			if System.BackgroundProcess == true {
-				return
-			}
+			defer func() { System.BackgroundProcess = false }()
 
-			System.BackgroundProcess = true
+			for xepgRegenPending {
 
-			for {
-				time.Sleep(time.Duration(1) * time.Second)
-				if System.ScanInProgress == 0 {
-					break
+				for System.ScanInProgress != 0 {
+					time.Sleep(time.Duration(1) * time.Second)
 				}
 
+				xepgRegenPending = false
+				regenerate()
+
 			}
-
-			System.ScanInProgress = 1
-			createXMLTVFile()
-			createM3UFile()
-			System.ScanInProgress = 0
-			showInfo("XEPG:" + fmt.Sprintf("Ready to use"))
-
-			System.BackgroundProcess = false
 
 		}()
 
@@ -595,7 +738,12 @@ func saveUserData(request RequestStruct) (err error) {
 
 	for userID, newUserData := range userData {
 
-		err = newCredentials(userID, newUserData.(map[string]interface{}))
+		userDataMap, ok := newUserData.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("saveUserData: user entry %s is not an object", userID)
+		}
+
+		err = newCredentials(userID, userDataMap)
 		if err != nil {
 			return
 		}
@@ -605,16 +753,16 @@ func saveUserData(request RequestStruct) (err error) {
 			return
 		}
 
-		delete(newUserData.(map[string]interface{}), "password")
-		delete(newUserData.(map[string]interface{}), "confirm")
+		delete(userDataMap, "password")
+		delete(userDataMap, "confirm")
 
-		if _, ok := newUserData.(map[string]interface{})["delete"]; ok {
+		if _, ok := userDataMap["delete"]; ok {
 
 			authentication.RemoveUser(userID)
 
 		} else {
 
-			err = authentication.WriteUserData(userID, newUserData.(map[string]interface{}))
+			err = authentication.WriteUserData(userID, userDataMap)
 			if err != nil {
 				return
 			}
@@ -630,8 +778,14 @@ func saveUserData(request RequestStruct) (err error) {
 func saveNewUser(request RequestStruct) (err error) {
 
 	var data = request.UserData
-	var username = data["username"].(string)
-	var password = data["password"].(string)
+	username, ok := data["username"].(string)
+	if !ok {
+		return fmt.Errorf("saveNewUser: username missing")
+	}
+	password, ok := data["password"].(string)
+	if !ok {
+		return fmt.Errorf("saveNewUser: password missing")
+	}
 
 	delete(data, "password")
 	delete(data, "confirm")
@@ -650,16 +804,36 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 
 	var wizard = jsonToMap(mapToJSON(request.Wizard))
 
+	// Rollback snapshot: a failed wizard step must not leave half-applied
+	// settings in RAM to be persisted by the next unrelated save (M36).
+	var snapshot SettingsStruct
+	if err := json.Unmarshal([]byte(mapToJSON(Settings)), &snapshot); err != nil {
+		return nextStep, err
+	}
+	var rollback = func() {
+		Settings = snapshot
+	}
+
 	for key, value := range wizard {
 
 		switch key {
 
 		case "tuner":
-			Settings.Tuner = int(value.(float64))
+			tuner, ok := value.(float64)
+			if !ok {
+				rollback()
+				return nextStep, fmt.Errorf("saveWizard: tuner is not a number")
+			}
+			Settings.Tuner = int(tuner)
 			nextStep = 1
 
 		case "epgSource":
-			Settings.EpgSource = value.(string)
+			epgSource, ok := value.(string)
+			if !ok {
+				rollback()
+				return nextStep, fmt.Errorf("saveWizard: epgSource is not a string")
+			}
+			Settings.EpgSource = epgSource
 			nextStep = 2
 
 		case "m3u", "xmltv":
@@ -668,7 +842,11 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 			var data = make(map[string]interface{})
 			var indicator, dataID string
 
-			filesMap = make(map[string]interface{})
+			source, ok := value.(string)
+			if !ok {
+				rollback()
+				return nextStep, fmt.Errorf("saveWizard: %s source is not a string", key)
+			}
 
 			data["type"] = key
 			data["new"] = true
@@ -687,8 +865,12 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 
 			}
 
+			if filesMap == nil {
+				filesMap = make(map[string]interface{})
+			}
+
 			dataID = indicator + randomString(19)
-			data["file.source"] = value.(string)
+			data["file.source"] = source
 
 			filesMap[dataID] = data
 
@@ -701,15 +883,15 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 
 				if err != nil {
 					ShowError(err, 000)
-					delete(filesMap, dataID)
-					return
+					rollback()
+					return nextStep, err
 				}
 
 				err = buildDatabaseDVR()
 				if err != nil {
 					ShowError(err, 000)
-					delete(filesMap, dataID)
-					return
+					rollback()
+					return nextStep, err
 				}
 
 				if Settings.EpgSource == "PMS" {
@@ -725,8 +907,8 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 				if err != nil {
 
 					ShowError(err, 000)
-					delete(filesMap, dataID)
-					return
+					rollback()
+					return nextStep, err
 
 				}
 
@@ -741,7 +923,8 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 
 	err = saveSettings(Settings)
 	if err != nil {
-		return
+		rollback()
+		return nextStep, err
 	}
 
 	return
@@ -761,7 +944,9 @@ func createFilterRules() (err error) {
 
 		err = json.Unmarshal([]byte(mapToJSON(f)), &filter)
 		if err != nil {
-			return
+			ShowError(err, 0)
+			err = nil
+			continue
 		}
 
 		switch filter.Type {
@@ -799,6 +984,9 @@ func createFilterRules() (err error) {
 func buildDatabaseDVR() (err error) {
 
 	System.ScanInProgress = 1
+	// Always release the flag, including on error paths: a stuck
+	// ScanInProgress silently disabled every later refresh (M39).
+	defer func() { System.ScanInProgress = 0 }()
 
 	Data.Streams.All = make([]interface{}, 0, System.UnfilteredChannelLimit)
 	Data.Streams.Active = make([]interface{}, 0, System.UnfilteredChannelLimit)
@@ -821,7 +1009,7 @@ func buildDatabaseDVR() (err error) {
 
 		var playlistFile = getLocalProviderFiles(fileType)
 
-		for n, i := range playlistFile {
+		for _, i := range playlistFile {
 
 			var channels []interface{}
 			var groupTitle, tvgID, uuid int = 0, 0, 0
@@ -831,25 +1019,23 @@ func buildDatabaseDVR() (err error) {
 			var id = strings.TrimSuffix(getFilenameFromPath(i), path.Ext(getFilenameFromPath(i)))
 			var playlistName = getProviderParameter(id, fileType, "name")
 
-			switch fileType {
+			var parseErr error
+			channels, parseErr = parsePlaylist(i, fileType)
 
-			case "m3u":
-				channels, err = parsePlaylist(i, fileType)
-			case "hdhr":
-				channels, err = parsePlaylist(i, fileType)
-
-			}
-
-			if err != nil {
-				ShowError(err, 1005)
-				err = errors.New(playlistName + ": Local copy of the file no longer exists")
-				ShowError(err, 0)
-				playlistFile = append(playlistFile[:n], playlistFile[n+1:]...)
+			if parseErr != nil {
+				// One missing/broken local copy must not block startup
+				// or the other providers (M39).
+				ShowError(parseErr, 1005)
+				ShowError(errors.New(playlistName+": Local copy of the file no longer exists"), 0)
+				continue
 			}
 
 			// Streams analysieren
 			for _, stream := range channels {
-				var s = stream.(map[string]string)
+				s, ok := stream.(map[string]string)
+				if !ok {
+					continue
+				}
 				s["_file.m3u.path"] = i
 				s["_file.m3u.name"] = playlistName
 				s["_file.m3u.id"] = id
@@ -982,7 +1168,6 @@ func buildDatabaseDVR() (err error) {
 		showWarning(2001)
 	}
 
-	System.ScanInProgress = 0
 	showInfo(fmt.Sprintf("All streams:%d", len(Data.Streams.All)))
 	showInfo(fmt.Sprintf("Active streams:%d", len(Data.Streams.Active)))
 	showInfo(fmt.Sprintf("Filter:%d", len(Data.Filter)))
@@ -1082,7 +1267,9 @@ func setProviderCompatibility(id, fileType string, compatibility map[string]int)
 			Settings.Files.XMLTV = dataMap
 		}
 
-		saveSettings(Settings)
+		if err := saveSettings(Settings); err != nil {
+			ShowError(err, 0)
+		}
 
 	}
 

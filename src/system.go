@@ -46,6 +46,12 @@ func createSystemFolders() (err error) {
 
 	}
 
+	// Config and backup hold provider credentials and password hashes:
+	// tighten existing folders too, not only newly created ones (M41).
+	// Best effort: a volume that refuses chmod must not block startup.
+	os.Chmod(System.Folder.Config, 0700)
+	os.Chmod(System.Folder.Backup, 0700)
+
 	return
 }
 
@@ -58,6 +64,9 @@ func createSystemFiles() (err error) {
 
 		err = checkFile(filename)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				return err
+			}
 			// File does not exist, will be created now
 			err = saveMapToJSONFile(filename, make(map[string]interface{}))
 			if err != nil {
@@ -68,6 +77,10 @@ func createSystemFiles() (err error) {
 			showDebug(debug, 1)
 
 		}
+
+		// Corrective chmod: WriteFile(0600) in the auth package does not
+		// change the mode of an already existing file (M41).
+		os.Chmod(filename, 0600)
 
 		switch file {
 
@@ -151,7 +164,7 @@ func loadSettings() (settings SettingsStruct, err error) {
 	defaults["ssdp"] = true
 	defaults["storeBufferInRAM"] = true
 	defaults["forceHttps"] = false
-    defaults["excludeStreamHttps"] = false
+	defaults["excludeStreamHttps"] = false
 	defaults["httpsPort"] = 443
 	defaults["httpsThreadfinDomain"] = ""
 	defaults["httpThreadfinDomain"] = ""
@@ -179,6 +192,29 @@ func loadSettings() (settings SettingsStruct, err error) {
 	err = json.Unmarshal([]byte(mapToJSON(settingsMap)), &settings)
 	if err != nil {
 		return SettingsStruct{}, err
+	}
+
+	// Remember keys the struct does not know (hand-edited, newer version)
+	// so saveSettings writes them back instead of dropping them at every
+	// startup (M33).
+	preservedSettingsKeys = unknownSettingsKeys(settingsMap, settings)
+
+	// Normalize nil maps from "null" values in a hand-edited or old
+	// settings.json: assignment into a nil map panics later (M37).
+	if settings.Filter == nil {
+		settings.Filter = make(map[int64]interface{})
+	}
+	if settings.Files.M3U == nil {
+		settings.Files.M3U = make(map[string]interface{})
+	}
+	if settings.Files.HDHR == nil {
+		settings.Files.HDHR = make(map[string]interface{})
+	}
+	if settings.Files.XMLTV == nil {
+		settings.Files.XMLTV = make(map[string]interface{})
+	}
+	if len(settings.TempPath) == 0 {
+		settings.TempPath = defaultTempPath()
 	}
 
 	// Einstellungen von den Flags übernehmen
@@ -222,9 +258,30 @@ func loadSettings() (settings SettingsStruct, err error) {
 }
 
 // Einstellungen speichern (Threadfin)
+// preservedSettingsKeys holds settings.json keys unknown to
+// SettingsStruct, merged back on every save (M33).
+var preservedSettingsKeys = make(map[string]interface{})
+
+func unknownSettingsKeys(settingsMap map[string]interface{}, settings SettingsStruct) map[string]interface{} {
+	known := jsonToMap(mapToJSON(settings))
+	unknown := make(map[string]interface{})
+	for key, value := range settingsMap {
+		if _, ok := known[key]; !ok {
+			unknown[key] = value
+		}
+	}
+	return unknown
+}
+
+func defaultTempPath() string {
+	return getPlatformPath(os.TempDir() + string(os.PathSeparator) + System.AppName + string(os.PathSeparator))
+}
+
 func saveSettings(settings SettingsStruct) (err error) {
 
-	if settings.BackupKeep == 0 {
+	// 0 is not offered by the UI (5-50) and means "unset"; a negative
+	// hand-edited value must never reach the backup rotation (M35).
+	if settings.BackupKeep < 1 {
 		settings.BackupKeep = 10
 	}
 
@@ -236,9 +293,30 @@ func saveSettings(settings SettingsStruct) (err error) {
 		settings.BufferTimeout = 0
 	}
 
+	// A temp.path overlapping config/data/backup (typo, copied path)
+	// must not become the recursively wiped folder: fall back to the
+	// default temp folder and say so (M34).
+	tempErr := validateTempPath(settings.TempPath)
+	if tempErr == nil && pathsOverlap(settings.TempPath, settings.BackupPath) {
+		tempErr = fmt.Errorf("temp.path %s overlaps backup.path %s", settings.TempPath, settings.BackupPath)
+	}
+	if tempErr != nil {
+		err := tempErr
+		ShowError(err, 0)
+		showInfo("Temp Folder:falling back to default temp folder")
+		settings.TempPath = defaultTempPath()
+	}
+
 	System.Folder.Temp = settings.TempPath + settings.UUID + string(os.PathSeparator)
 
-	err = writeByteToFile(System.File.Settings, []byte(mapToJSON(settings)))
+	settingsMap := jsonToMap(mapToJSON(settings))
+	for key, value := range preservedSettingsKeys {
+		if _, ok := settingsMap[key]; !ok {
+			settingsMap[key] = value
+		}
+	}
+
+	err = writeByteToFile(System.File.Settings, []byte(mapToJSON(settingsMap)))
 	if err != nil {
 		return
 	}
@@ -379,9 +457,11 @@ func getStreamInfo(urlID string) (streamInfo StreamInfo, err error) {
 
 	if s, ok := Data.Cache.StreamingURLS[urlID]; ok {
 		s.URL = strings.Trim(s.URL, "\r\n")
-		s.BackupChannel1 = s.BackupChannel1
-		s.BackupChannel2 = s.BackupChannel2
-		s.BackupChannel3 = s.BackupChannel3
+		for _, backup := range []*BackupStream{s.BackupChannel1, s.BackupChannel2, s.BackupChannel3} {
+			if backup != nil {
+				backup.URL = strings.Trim(backup.URL, "\r\n")
+			}
+		}
 
 		streamInfo = s
 	} else {
@@ -396,4 +476,23 @@ func isRunningInContainer() bool {
 		return false
 	}
 	return true
+}
+
+// claimImageCaching atomically claims the image-cache slot. It is used
+// both by the caching goroutines (claimed before launch, M40) and by the
+// maintenance purge, so deletion and caching never run at the same time.
+func claimImageCaching() bool {
+	systemMutex.Lock()
+	defer systemMutex.Unlock()
+	if System.ImageCachingInProgress != 0 {
+		return false
+	}
+	System.ImageCachingInProgress = 1
+	return true
+}
+
+func releaseImageCaching() {
+	systemMutex.Lock()
+	defer systemMutex.Unlock()
+	System.ImageCachingInProgress = 0
 }

@@ -71,12 +71,6 @@ func Init() (err error) {
 	// Default Logeinträge, wird später von denen aus der settings.json überschrieben. Muss gemacht werden, damit die ersten Einträge auch im Log (webUI aangezeigt werden)
 	Settings.LogEntriesRAM = 500
 
-	// Variablen für den Update Prozess
-	//System.Update.Git = "https://github.com/Threadfin/Threadfin/blob"
-	System.Update.Git = fmt.Sprintf("https://github.com/%s/%s", System.GitHub.User, System.GitHub.Repo)
-	System.Update.Github = fmt.Sprintf("https://api.github.com/repos/%s/%s", System.GitHub.User, System.GitHub.Repo)
-	System.Update.Name = "Threadfin"
-
 	// Ordnerpfade festlegen
 	var tempFolder = os.TempDir() + string(os.PathSeparator) + System.AppName + string(os.PathSeparator)
 	tempFolder = getPlatformPath(strings.Replace(tempFolder, "//", "/", -1))
@@ -165,18 +159,23 @@ func Init() (err error) {
 
 	_, err = loadSettings()
 	if err != nil {
+		// Corrupt or unreadable settings.json: quarantine it and restore
+		// the newest auto-backup instead of refusing to start (M33). If
+		// no usable backup exists, fail with the original error and
+		// leave the file in place for manual repair.
 		ShowError(err, 0)
-		return
-	}
-
-	// Berechtigung aller Ordner überprüfen
-	err = checkFilePermission(System.Folder.Config)
-	if err == nil {
-		err = checkFilePermission(System.Folder.Temp)
+		if recoverErr := recoverSettingsFromBackup(); recoverErr != nil {
+			ShowError(recoverErr, 0)
+			return
+		}
+		_, err = loadSettings()
+		if err != nil {
+			ShowError(err, 0)
+			return
+		}
 	}
 
 	// Separaten tmp Ordner für jede Instanz
-	//System.Folder.Temp = System.Folder.Temp + Settings.UUID + string(os.PathSeparator)
 	showInfo(fmt.Sprintf("Temporary Folder:%s", getPlatformPath(System.Folder.Temp)))
 
 	err = checkFolder(System.Folder.Temp)
@@ -184,8 +183,23 @@ func Init() (err error) {
 		return
 	}
 
-	err = removeChildItems(getPlatformPath(System.Folder.Temp))
+	// Only wipe a temp folder that is ours (sentinel), never a folder a
+	// mistyped temp.path happens to point at (M34).
+	err = wipeTempFolder(getPlatformPath(System.Folder.Temp))
 	if err != nil {
+		return
+	}
+
+	// Berechtigung aller Ordner überprüfen: a read-only config volume
+	// must be reported here, not masked by the next check.
+	err = checkFilePermission(System.Folder.Config)
+	if err != nil {
+		ShowError(err, 0)
+		return
+	}
+	err = checkFilePermission(System.Folder.Temp)
+	if err != nil {
+		ShowError(err, 0)
 		return
 	}
 
@@ -243,6 +257,7 @@ func StartSystem(updateProviderFiles bool) (err error) {
 	setDeviceID()
 
 	if System.ScanInProgress == 1 {
+		showInfo("StartSystem:scan already in progress, skipping")
 		return
 	}
 

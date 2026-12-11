@@ -1,14 +1,18 @@
 package src
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -16,6 +20,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"bufio"
 	"threadfin/src/internal/imgcache"
@@ -28,7 +34,7 @@ func checkXMLCompatibility(id string, body []byte) (err error) {
 	var xmltv XMLTV
 	var compatibility = make(map[string]int)
 
-	err = xml.Unmarshal(body, &xmltv)
+	xmltv, err = parseXMLTVBytes(body)
 	if err != nil {
 		return
 	}
@@ -45,7 +51,423 @@ func checkXMLCompatibility(id string, body []byte) (err error) {
 	return
 }
 
-var buildXEPGCount int
+// channelIdentityHash is the historical channel identity: MD5 over
+// URL + tvg-id (when present) + M3U file ID. The formula is unchanged so
+// existing databases keep matching; fallback identities (see
+// channelIdentityIndex) only apply when this hash does not match.
+func channelIdentityHash(url, tvgID, fileM3UID string) string {
+	input := url + fileM3UID
+	if tvgID != "" {
+		input = url + tvgID + fileM3UID
+	}
+	sum := md5.Sum([]byte(input))
+	return hex.EncodeToString(sum[:])
+}
+
+var epgAccentFold = map[rune]string{
+	'à': "a", 'á': "a", 'â': "a", 'ã': "a", 'ä': "a", 'å': "a", 'æ': "ae",
+	'ç': "c",
+	'è': "e", 'é': "e", 'ê': "e", 'ë': "e",
+	'ì': "i", 'í': "i", 'î': "i", 'ï': "i",
+	'ñ': "n",
+	'ò': "o", 'ó': "o", 'ô': "o", 'õ': "o", 'ö': "o", 'ø': "o", 'œ': "oe",
+	'ù': "u", 'ú': "u", 'û': "u", 'ü': "u",
+	'ý': "y", 'ÿ': "y",
+	'ß': "ss",
+}
+
+// normalizeEPGKey folds case, accents and whitespace so that e.g.
+// "TF1.fr", "tf1.fr" and "Télé Québec" vs "tele quebec" compare equal.
+// It is only used for lookup keys, never for displayed values.
+func normalizeEPGKey(value string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(value)) {
+		if folded, ok := epgAccentFold[r]; ok {
+			b.WriteString(folded)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// isUnmappedMapping reports whether a channel carries no EPG mapping.
+// "-" is the placeholder written by earlier auto-mapping passes; it must
+// be treated as "not mapped yet", not as a definitive answer.
+func isUnmappedMapping(xmltvFile, xMapping string) bool {
+	return (xmltvFile == "" || xmltvFile == "-") && (xMapping == "" || xMapping == "-")
+}
+
+// hasRealMapping reports whether a channel is mapped to an actual XMLTV
+// source (as opposed to unmapped or the Threadfin dummy guide).
+func hasRealMapping(channel XEPGChannelStruct) bool {
+	return channel.XmltvFile != "" && channel.XmltvFile != "-" &&
+		channel.XmltvFile != "Threadfin Dummy" &&
+		channel.XMapping != "" && channel.XMapping != "-"
+}
+
+// shouldAutoMap limits auto-mapping retries to inactive, unmapped
+// channels. An active channel left unmapped ("-") is a manual choice and
+// is never overridden; an inactive channel whose first auto-mapping
+// attempt failed (no XMLTV source yet, tvg-id not published yet) is
+// retried on every refresh instead of staying unmapped forever.
+func shouldAutoMap(channel XEPGChannelStruct) bool {
+	return !channel.XActive && isUnmappedMapping(channel.XmltvFile, channel.XMapping)
+}
+
+// shouldApplyDummyPPV decides whether the dummy PPV guide may replace a
+// live channel's mapping. A real (manual or auto) mapping is never
+// overwritten, however sparse its programme data is.
+func shouldApplyDummyPPV(channel XEPGChannelStruct, live bool, programCount int) bool {
+	return live && programCount <= 3 && !hasRealMapping(channel)
+}
+
+// imageURL resolves a logo URL through the image cache when it exists.
+// The cache is only built by buildXEPG; generating a guide before that
+// (or after a failed cache init) must not panic on a nil cache.
+func imageURL(src string) string {
+	imgc := Data.Cache.Images
+	if imgc == nil || imgc.Image.GetURL == nil {
+		return src
+	}
+	return imgc.Image.GetURL(src, Settings.HttpThreadfinDomain, Settings.Port, Settings.ForceHttps, Settings.HttpsPort, Settings.HttpsThreadfinDomain)
+}
+
+// decodeFilters converts the settings filter map to structs once, instead
+// of re-marshalling it for every channel and every programme.
+func decodeFilters() []FilterStruct {
+	filters := make([]FilterStruct, 0, len(Settings.Filter))
+	for _, filter := range Settings.Filter {
+		filterJSON, _ := json.Marshal(filter)
+		f := FilterStruct{}
+		if err := json.Unmarshal(filterJSON, &f); err == nil {
+			filters = append(filters, f)
+		}
+	}
+	return filters
+}
+
+// applyFilterCategory returns the category configured for a group, or the
+// current value when no filter matches (or, with onlyIfEmpty, when a
+// category is already set).
+func applyFilterCategory(groupTitle, current string, filters []FilterStruct, onlyIfEmpty bool) string {
+	if onlyIfEmpty && current != "" {
+		return current
+	}
+	for _, filter := range filters {
+		if groupTitle == filter.Filter {
+			return filter.Category
+		}
+	}
+	return current
+}
+
+type xmltvChannelRef struct {
+	file string
+	id   string
+}
+
+// xmltvChannelIndex indexes every mapped XMLTV channel by exact ID and by
+// normalized ID, built once per phase instead of scanning the whole
+// mapping for every channel. A normalized ID shared by several distinct
+// channels is ambiguous and never resolves.
+type xmltvChannelIndex struct {
+	exact      map[string]xmltvChannelRef
+	normalized map[string]xmltvChannelRef
+	ambiguous  map[string]bool
+}
+
+func buildXMLTVChannelIndex(mapping map[string]interface{}) *xmltvChannelIndex {
+	index := &xmltvChannelIndex{
+		exact:      make(map[string]xmltvChannelRef),
+		normalized: make(map[string]xmltvChannelRef),
+		ambiguous:  make(map[string]bool),
+	}
+	files := make([]string, 0, len(mapping))
+	for file := range mapping {
+		files = append(files, file)
+	}
+	sort.Strings(files) // deterministic winner when an ID exists in several files
+	for _, file := range files {
+		channelsMap, ok := mapping[file].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		ids := make([]string, 0, len(channelsMap))
+		for id := range channelsMap {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			channelID := id
+			if chmap, ok := channelsMap[id].(map[string]interface{}); ok {
+				if value, ok := chmap["id"].(string); ok && value != "" {
+					channelID = value
+				}
+			}
+			ref := xmltvChannelRef{file: file, id: channelID}
+			if _, exists := index.exact[id]; !exists {
+				index.exact[id] = ref
+			}
+			key := normalizeEPGKey(id)
+			if key == "" {
+				continue
+			}
+			if existing, exists := index.normalized[key]; exists {
+				if existing != ref {
+					index.ambiguous[key] = true
+				}
+			} else {
+				index.normalized[key] = ref
+			}
+		}
+	}
+	return index
+}
+
+func (index *xmltvChannelIndex) lookup(tvgID string) (file, channelID string, ok bool) {
+	if tvgID == "" || index == nil {
+		return "", "", false
+	}
+	if ref, exists := index.exact[tvgID]; exists {
+		return ref.file, ref.id, true
+	}
+	key := normalizeEPGKey(tvgID)
+	if key == "" || index.ambiguous[key] {
+		return "", "", false
+	}
+	if ref, exists := index.normalized[key]; exists {
+		return ref.file, ref.id, true
+	}
+	return "", "", false
+}
+
+// channelNumberAllocator tracks every channel number already in use so a
+// number is never handed out twice. Numbers are tracked both as strings
+// (the emitted XMLTV channel ID) and as floats ("101" and "101.0" are the
+// same guide number for Plex/Jellyfin).
+type channelNumberAllocator struct {
+	takenNumbers map[float64]bool
+	takenIDs     map[string]bool
+}
+
+func newChannelNumberAllocator() *channelNumberAllocator {
+	return &channelNumberAllocator{
+		takenNumbers: make(map[float64]bool),
+		takenIDs:     make(map[string]bool),
+	}
+}
+
+// reserve records an existing channel ID and reports whether it collided
+// with a number or ID already reserved.
+func (allocator *channelNumberAllocator) reserve(id string) (collision bool) {
+	if id == "" {
+		return false
+	}
+	if allocator.takenIDs[id] {
+		collision = true
+	}
+	if number, err := strconv.ParseFloat(id, 64); err == nil {
+		if allocator.takenNumbers[number] {
+			collision = true
+		}
+		allocator.takenNumbers[number] = true
+	}
+	allocator.takenIDs[id] = true
+	return collision
+}
+
+func (allocator *channelNumberAllocator) freeNumber(start float64) string {
+	for allocator.takenNumbers[start] {
+		start++
+	}
+	id := fmt.Sprintf("%g", start)
+	allocator.reserve(id)
+	return id
+}
+
+// claimProviderNumber takes the provider tvg-chno when it is free;
+// on collision the channel gets the first free number at or after
+// firstFree instead of emitting a duplicate guide number.
+func (allocator *channelNumberAllocator) claimProviderNumber(tvgChno string, firstFree float64) (id string, collision bool) {
+	if tvgChno == "" {
+		return allocator.freeNumber(firstFree), false
+	}
+	if allocator.reserve(tvgChno) {
+		return allocator.freeNumber(firstFree), true
+	}
+	return tvgChno, false
+}
+
+// --- XMLTV parsing with charset support (M30) ---
+
+var windows1252High = map[byte]rune{
+	0x80: '€', 0x82: '‚', 0x83: 'ƒ', 0x84: '„', 0x85: '…',
+	0x86: '†', 0x87: '‡', 0x88: 'ˆ', 0x89: '‰', 0x8A: 'Š',
+	0x8B: '‹', 0x8C: 'Œ', 0x8E: 'Ž', 0x91: '‘', 0x92: '’',
+	0x93: '“', 0x94: '”', 0x95: '•', 0x96: '–', 0x97: '—',
+	0x98: '˜', 0x99: '™', 0x9A: 'š', 0x9B: '›', 0x9C: 'œ',
+	0x9E: 'ž', 0x9F: 'Ÿ',
+}
+
+// singleByteReader transcodes a single-byte encoding (ISO-8859-1 or
+// windows-1252, both common in French EPG feeds) to UTF-8 on the fly.
+type singleByteReader struct {
+	input   io.Reader
+	windows bool
+	pending []byte
+	err     error
+}
+
+func (reader *singleByteReader) Read(p []byte) (int, error) {
+	for len(reader.pending) == 0 {
+		if reader.err != nil {
+			return 0, reader.err
+		}
+		buf := make([]byte, 4096)
+		n, err := reader.input.Read(buf)
+		for _, b := range buf[:n] {
+			var r rune
+			switch {
+			case b < 0x80:
+				r = rune(b)
+			case reader.windows && b >= 0x80 && b <= 0x9F:
+				if mapped, ok := windows1252High[b]; ok {
+					r = mapped
+				} else {
+					r = utf8.RuneError
+				}
+			default:
+				r = rune(b) // ISO-8859-1 identity for 0xA0-0xFF
+			}
+			var encoded [utf8.UTFMax]byte
+			size := utf8.EncodeRune(encoded[:], r)
+			reader.pending = append(reader.pending, encoded[:size]...)
+		}
+		reader.err = err
+	}
+	n := copy(p, reader.pending)
+	reader.pending = reader.pending[n:]
+	return n, nil
+}
+
+func decodeUTF16(input io.Reader, bigEndian bool) (io.Reader, error) {
+	content, err := io.ReadAll(input)
+	if err != nil {
+		return nil, err
+	}
+	if len(content) >= 2 {
+		switch {
+		case content[0] == 0xFF && content[1] == 0xFE:
+			bigEndian = false
+			content = content[2:]
+		case content[0] == 0xFE && content[1] == 0xFF:
+			bigEndian = true
+			content = content[2:]
+		}
+	}
+	units := make([]uint16, 0, len(content)/2)
+	for i := 0; i+1 < len(content); i += 2 {
+		if bigEndian {
+			units = append(units, uint16(content[i])<<8|uint16(content[i+1]))
+		} else {
+			units = append(units, uint16(content[i+1])<<8|uint16(content[i]))
+		}
+	}
+	return strings.NewReader(string(utf16.Decode(units))), nil
+}
+
+// charsetReader is the encoding/xml CharsetReader hook. Without it, a
+// guide declaring ISO-8859-1 or windows-1252 is read as UTF-8 and its
+// accents are mangled or the whole file is rejected. Unknown charsets
+// fall back to identity instead of rejecting the whole guide.
+func charsetReader(charset string, input io.Reader) (io.Reader, error) {
+	switch strings.ToLower(strings.TrimSpace(charset)) {
+	case "", "utf-8", "utf8", "us-ascii", "ascii":
+		return input, nil
+	case "iso-8859-1", "iso8859-1", "iso8859", "iso-8859", "latin1", "latin-1",
+		"iso-8859-15", "iso8859-15", "latin9":
+		return &singleByteReader{input: input}, nil
+	case "windows-1252", "cp1252", "cp-1252", "x-cp1252":
+		return &singleByteReader{input: input, windows: true}, nil
+	case "utf-16", "utf-16be":
+		return decodeUTF16(input, true)
+	case "utf-16le":
+		return decodeUTF16(input, false)
+	default:
+		return input, nil
+	}
+}
+
+var xmlNamedEntities = map[string]string{
+	"nbsp": "&#160;", "copy": "&#169;", "reg": "&#174;", "trade": "&#8482;",
+	"hellip": "&#8230;", "mdash": "&#8212;", "ndash": "&#8211;",
+	"lsquo": "&#8216;", "rsquo": "&#8217;", "ldquo": "&#8220;", "rdquo": "&#8221;",
+	"laquo": "&#171;", "raquo": "&#187;", "deg": "&#176;", "plusmn": "&#177;",
+	"times": "&#215;", "divide": "&#247;", "euro": "&#8364;", "pound": "&#163;",
+	"yen": "&#165;", "cent": "&#162;", "middot": "&#183;", "bull": "&#8226;",
+	"agrave": "&#224;", "aacute": "&#225;", "acirc": "&#226;", "ccedil": "&#231;",
+	"egrave": "&#232;", "eacute": "&#233;", "ecirc": "&#234;", "euml": "&#235;",
+	"icirc": "&#238;", "iuml": "&#239;", "ocirc": "&#244;", "ugrave": "&#249;",
+	"ucirc": "&#251;", "Agrave": "&#192;", "Ccedil": "&#199;", "Egrave": "&#200;",
+	"Eacute": "&#201;", "Ecirc": "&#202;",
+}
+
+var xmlEntityPattern = regexp.MustCompile(`&([A-Za-z][A-Za-z0-9]+);`)
+
+// sanitizeXMLTVBytes repairs the two defects that make encoding/xml
+// reject an otherwise usable guide wholesale: HTML named entities
+// (&nbsp; and friends, undefined in XML) and raw control characters.
+// It is only ever applied after a strict parse has already failed, so
+// valid documents are never altered.
+func sanitizeXMLTVBytes(body []byte) []byte {
+	sanitized := xmlEntityPattern.ReplaceAllFunc(body, func(match []byte) []byte {
+		name := string(match[1 : len(match)-1])
+		if replacement, ok := xmlNamedEntities[name]; ok {
+			return []byte(replacement)
+		}
+		return match
+	})
+	return bytes.Map(func(r rune) rune {
+		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+			return -1
+		}
+		return r
+	}, sanitized)
+}
+
+// parseXMLTVBytes parses a guide honouring its declared charset, with one
+// tolerant retry (see sanitizeXMLTVBytes) before giving up. The original
+// strict error is returned when the retry also fails.
+func parseXMLTVBytes(body []byte) (XMLTV, error) {
+	var xmltv XMLTV
+	decoder := xml.NewDecoder(bytes.NewReader(body))
+	decoder.CharsetReader = charsetReader
+	if err := decoder.Decode(&xmltv); err == nil {
+		return xmltv, nil
+	} else {
+		sanitized := sanitizeXMLTVBytes(body)
+		if bytes.Equal(sanitized, body) {
+			return XMLTV{}, err
+		}
+		var retry XMLTV
+		retryDecoder := xml.NewDecoder(bytes.NewReader(sanitized))
+		retryDecoder.CharsetReader = charsetReader
+		if retryErr := retryDecoder.Decode(&retry); retryErr != nil {
+			return XMLTV{}, err
+		}
+		return retry, nil
+	}
+}
+
+// buildProgramIndex groups programmes by channel ID once per parsed file,
+// replacing the per-channel scan of every programme in the file.
+func buildProgramIndex(xmltv *XMLTV) {
+	xmltv.programsByChannel = make(map[string][]*Program, len(xmltv.Channel))
+	for _, program := range xmltv.Program {
+		xmltv.programsByChannel[program.Channel] = append(xmltv.programsByChannel[program.Channel], program)
+	}
+}
 
 // XEPG Daten erstellen
 func buildXEPG(background bool) {
@@ -89,13 +511,11 @@ func buildXEPG(background bool) {
 
 				showInfo("XEPG:" + fmt.Sprintf("Ready to use"))
 
-				if Settings.CacheImages && System.ImageCachingInProgress == 0 {
+				if Settings.CacheImages && Data.Cache.Images != nil && claimImageCaching() {
 
 					go func() {
 
-						systemMutex.Lock()
-						System.ImageCachingInProgress = 1
-						systemMutex.Unlock()
+						defer releaseImageCaching()
 
 						showInfo(fmt.Sprintf("Image Caching:Images are cached (%d)", len(Data.Cache.Images.Queue)))
 
@@ -105,10 +525,6 @@ func buildXEPG(background bool) {
 
 						createXMLTVFile()
 						createM3UFile()
-
-						systemMutex.Lock()
-						System.ImageCachingInProgress = 0
-						systemMutex.Unlock()
 
 					}()
 
@@ -139,13 +555,11 @@ func buildXEPG(background bool) {
 
 			go func() {
 
-				if Settings.CacheImages && System.ImageCachingInProgress == 0 {
+				if Settings.CacheImages && Data.Cache.Images != nil && claimImageCaching() {
 
 					go func() {
 
-						systemMutex.Lock()
-						System.ImageCachingInProgress = 1
-						systemMutex.Unlock()
+						defer releaseImageCaching()
 
 						showInfo(fmt.Sprintf("Image Caching:Images are cached (%d)", len(Data.Cache.Images.Queue)))
 
@@ -155,10 +569,6 @@ func buildXEPG(background bool) {
 
 						createXMLTVFile()
 						createM3UFile()
-
-						systemMutex.Lock()
-						System.ImageCachingInProgress = 0
-						systemMutex.Unlock()
 
 					}()
 
@@ -270,28 +680,44 @@ func createXEPGMapping() {
 			var xmltv XMLTV
 			err = getLocalXMLTV(file, &xmltv)
 			if err != nil {
-				Data.XMLTV.Files = append(Data.XMLTV.Files, Data.XMLTV.Files[i+1:]...)
+				Data.XMLTV.Files = append(Data.XMLTV.Files[:i], Data.XMLTV.Files[i+1:]...)
 				var errMsg = err.Error()
 				err = errors.New(getProviderParameter(fileID, "xmltv", "name") + ": " + errMsg)
 				ShowError(err, 000)
+				continue
 			}
 
 			// XML Parsen (Provider Datei)
 			if err == nil {
-				var imgc = Data.Cache.Images
 				// Daten aus der XML Datei in eine temporäre Map schreiben
 				var xmltvMap = make(map[string]interface{}, len(xmltv.Channel)) // Pre-allocate
+				var skippedChannels int
 
 				for _, c := range xmltv.Channel {
+					if c.ID == "" {
+						skippedChannels++
+						continue
+					}
+					if _, exists := xmltvMap[c.ID]; exists {
+						// Duplicate channel ID in the guide: keep the
+						// first definition instead of silently letting
+						// the last one win.
+						skippedChannels++
+						continue
+					}
 					var channel = make(map[string]interface{}, 4) // Pre-allocate
 
 					channel["id"] = c.ID
 					channel["display-name"] = friendlyDisplayName(*c)
-					channel["icon"] = imgc.Image.GetURL(c.Icon.Src, Settings.HttpThreadfinDomain, Settings.Port, Settings.ForceHttps, Settings.HttpsPort, Settings.HttpsThreadfinDomain)
+					channel["icon"] = imageURL(c.Icon.Src)
 					channel["active"] = c.Active
 
 					xmltvMap[c.ID] = channel
 
+				}
+
+				if skippedChannels > 0 {
+					showInfo(fmt.Sprintf("XEPG:%s: skipped %d duplicate or empty channel IDs", getProviderParameter(fileID, "xmltv", "name"), skippedChannels))
 				}
 
 				tmpMap[getFilenameFromPath(file)] = xmltvMap
@@ -337,22 +763,194 @@ func createXEPGMapping() {
 	return
 }
 
+// channelMatchKey is the key historically used to pair an XEPG channel
+// with a stream for URL refresh: tvg-id, falling back to tvg-name.
+func channelMatchKey(tvgID, tvgName string) string {
+	if tvgID != "" {
+		return tvgID
+	}
+	return tvgName
+}
+
+// uniqueURLRewrites decides which stored channel URLs may be refreshed
+// from the current playlist (M25). A key shared by several streams
+// (backup channels carrying the same tvg-id) or by several stored
+// channels is ambiguous: rewriting every stored channel to the last
+// stream seen collapsed backups onto one URL, after which duplicate
+// removal deleted them. Only keys unique on both sides are rewritten;
+// ambiguous keys are left untouched and counted for the log. Empty keys
+// never match.
+func uniqueURLRewrites(streams []M3UChannelStructXEPG, dbChannels map[string]XEPGChannelStruct) (rewrites map[string]string, ambiguous int) {
+	streamCounts := make(map[string]int)
+	streamURLs := make(map[string]string)
+	for _, stream := range streams {
+		key := channelMatchKey(stream.TvgID, stream.TvgName)
+		if key == "" {
+			continue
+		}
+		streamCounts[key]++
+		streamURLs[key] = stream.URL
+	}
+	dbCounts := make(map[string]int)
+	for _, channel := range dbChannels {
+		key := channelMatchKey(channel.TvgID, channel.TvgName)
+		if key == "" {
+			continue
+		}
+		dbCounts[key]++
+	}
+	rewrites = make(map[string]string)
+	for key, url := range streamURLs {
+		if dbCounts[key] == 0 {
+			continue
+		}
+		if streamCounts[key] == 1 && dbCounts[key] == 1 {
+			rewrites[key] = url
+		} else {
+			ambiguous++
+		}
+	}
+	return rewrites, ambiguous
+}
+
+// channelIdentityIndex holds fallback identities for channels whose
+// primary hash no longer matches (M26): provider URL rotation, tvg-id
+// change, or the provider being removed and re-added under a new file ID
+// all change the hash and used to orphan the stored channel (mapping,
+// number, backups lost, old entry deleted by cleanup in the same
+// refresh). A fallback key only resolves when it is unique in the
+// database AND unique among the incoming streams, so backup channels
+// sharing a tvg-id or a name are never merged by guessing.
+type channelIdentityIndex struct {
+	byUUID      map[string]XEPGChannelStruct
+	byURL       map[string]XEPGChannelStruct
+	byTvgID     map[string]XEPGChannelStruct
+	byNameGroup map[string]XEPGChannelStruct
+}
+
+func identityNameGroupKey(name, group string) string {
+	if normalizeEPGKey(name) == "" {
+		return ""
+	}
+	return normalizeEPGKey(name) + "\x00" + normalizeEPGKey(group)
+}
+
+func buildChannelIdentityIndex(dbChannels map[string]XEPGChannelStruct, streams []M3UChannelStructXEPG) *channelIdentityIndex {
+	incoming := map[string]map[string]int{
+		"uuid": {}, "url": {}, "tvgid": {}, "namegroup": {},
+	}
+	for _, stream := range streams {
+		if stream.UUIDValue != "" {
+			incoming["uuid"][stream.UUIDValue]++
+		}
+		if url := strings.TrimSpace(stream.URL); url != "" {
+			incoming["url"][url]++
+		}
+		if key := normalizeEPGKey(stream.TvgID); key != "" {
+			incoming["tvgid"][key]++
+		}
+		if key := identityNameGroupKey(stream.TvgName, stream.GroupTitle); key != "" {
+			incoming["namegroup"][key]++
+		}
+	}
+
+	index := &channelIdentityIndex{
+		byUUID:      make(map[string]XEPGChannelStruct),
+		byURL:       make(map[string]XEPGChannelStruct),
+		byTvgID:     make(map[string]XEPGChannelStruct),
+		byNameGroup: make(map[string]XEPGChannelStruct),
+	}
+	ambiguous := map[string]map[string]bool{
+		"uuid": {}, "url": {}, "tvgid": {}, "namegroup": {},
+	}
+	add := func(kind string, target map[string]XEPGChannelStruct, key string, channel XEPGChannelStruct) {
+		if key == "" || incoming[kind][key] != 1 || ambiguous[kind][key] {
+			return
+		}
+		if _, exists := target[key]; exists {
+			delete(target, key)
+			ambiguous[kind][key] = true
+			return
+		}
+		target[key] = channel
+	}
+	for _, channel := range dbChannels {
+		add("uuid", index.byUUID, channel.UUIDValue, channel)
+		add("url", index.byURL, strings.TrimSpace(channel.URL), channel)
+		add("tvgid", index.byTvgID, normalizeEPGKey(channel.TvgID), channel)
+		add("namegroup", index.byNameGroup, identityNameGroupKey(channel.TvgName, channel.GroupTitle), channel)
+	}
+	return index
+}
+
+// lookup finds the stored channel for a stream whose hash did not match,
+// strongest identity first: UUID, then exact URL, then tvg-id
+// (case/accent-insensitive), then name+group. Channels already claimed
+// by another stream in this refresh, channels whose stored URL is now
+// in the inactive list, and candidates carrying a different UUID are
+// never taken.
+func (index *channelIdentityIndex) lookup(stream M3UChannelStructXEPG, claimed map[string]bool, inactiveURLs map[string]bool) (XEPGChannelStruct, bool) {
+	candidates := []struct {
+		target map[string]XEPGChannelStruct
+		key    string
+	}{
+		{index.byUUID, stream.UUIDValue},
+		{index.byURL, strings.TrimSpace(stream.URL)},
+		{index.byTvgID, normalizeEPGKey(stream.TvgID)},
+		{index.byNameGroup, identityNameGroupKey(stream.TvgName, stream.GroupTitle)},
+	}
+	for _, candidate := range candidates {
+		if candidate.key == "" {
+			continue
+		}
+		channel, ok := candidate.target[candidate.key]
+		if !ok {
+			continue
+		}
+		if claimed[channel.XEPG] || inactiveURLs[channel.URL] {
+			continue
+		}
+		if stream.UUIDValue != "" && channel.UUIDValue != "" && stream.UUIDValue != channel.UUIDValue {
+			continue
+		}
+		return channel, true
+	}
+	return XEPGChannelStruct{}, false
+}
+
+func inactiveStreamURLSet() map[string]bool {
+	urls := make(map[string]bool, len(Data.Streams.Inactive))
+	for _, channel := range Data.Streams.Inactive {
+		chMap, ok := channel.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if url, ok := chMap["url"].(string); ok {
+			urls[url] = true
+		}
+	}
+	return urls
+}
+
 // XEPG Datenbank erstellen / aktualisieren
 func createXEPGDatabase() (err error) {
 
-	var allChannelNumbers = make([]float64, 0, System.UnfilteredChannelLimit)
 	Data.Cache.Streams.Active = make([]string, 0, System.UnfilteredChannelLimit)
-	Data.XEPG.Channels = make(map[string]interface{}, System.UnfilteredChannelLimit)
 
 	// Clear streaming URL cache
 	Data.Cache.StreamingURLS = make(map[string]StreamInfo)
 	saveMapToJSONFile(System.File.URLS, Data.Cache.StreamingURLS)
 
-	Data.Cache.Streams.Active = make([]string, 0, System.UnfilteredChannelLimit)
 	Data.XEPG.Channels, err = loadJSONFileToMap(System.File.XEPG)
 	if err != nil {
 		ShowError(err, 1004)
 		return err
+	}
+	if Data.XEPG.Channels == nil {
+		// A database file containing JSON null loads as a nil map;
+		// proceeding would panic on assignment or save the nil back
+		// over the file. Refuse and keep the file untouched.
+		return fmt.Errorf("XEPG database is null, keeping the existing file untouched")
 	}
 
 	settings, err := loadJSONFileToMap(System.File.Settings)
@@ -372,288 +970,226 @@ func createXEPGDatabase() (err error) {
 	// Remove duplicate channels from existing XEPG database based on new hash logic
 	removeDuplicateChannels()
 
-	// Get current M3U channels
-	m3uChannels := make(map[string]M3UChannelStructXEPG)
+	// Decode the active streams once; every phase below reuses them
+	// instead of re-marshalling each stream per lookup.
+	streams := make([]M3UChannelStructXEPG, 0, len(Data.Streams.Active))
 	for _, dsa := range Data.Streams.Active {
 		var m3uChannel M3UChannelStructXEPG
-		err = json.Unmarshal([]byte(mapToJSON(dsa)), &m3uChannel)
-		if err == nil {
-			// Use tvg-id as the key for matching channels
-			key := m3uChannel.TvgID
-			if key == "" {
-				key = m3uChannel.TvgName
-			}
-			m3uChannels[key] = m3uChannel
+		if err = json.Unmarshal([]byte(mapToJSON(dsa)), &m3uChannel); err != nil {
+			return err
 		}
+		if m3uChannel.TvgName == "" {
+			m3uChannel.TvgName = m3uChannel.Name
+		}
+		streams = append(streams, m3uChannel)
 	}
 
-	// Update URLs in XEPG database
+	// Decode the stored channels once, same reason.
+	dbChannels := make(map[string]XEPGChannelStruct, len(Data.XEPG.Channels))
 	for id, dxc := range Data.XEPG.Channels {
 		var xepgChannel XEPGChannelStruct
-		err = json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
-		if err == nil {
-			// Find matching M3U channel using tvg-id or tvg-name
-			key := xepgChannel.TvgID
-			if key == "" {
-				key = xepgChannel.TvgName
-			}
-			if m3uChannel, ok := m3uChannels[key]; ok {
-				// Always update URL if it's different
-				if xepgChannel.URL != m3uChannel.URL {
-					xepgChannel.URL = m3uChannel.URL
-					Data.XEPG.Channels[id] = xepgChannel
-				}
-			}
+		if err = json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel); err != nil {
+			return err
+		}
+		if xepgChannel.TvgName == "" {
+			xepgChannel.TvgName = xepgChannel.Name
+		}
+		dbChannels[id] = xepgChannel
+	}
+
+	// Refresh stored URLs from the playlist, but only where the pairing
+	// key is unique on both sides (M25: backup channels sharing a
+	// tvg-id must keep their own URLs).
+	rewrites, ambiguousKeys := uniqueURLRewrites(streams, dbChannels)
+	if ambiguousKeys > 0 {
+		showInfo(fmt.Sprintf("XEPG:Skipped URL refresh for %d ambiguous tvg-id/name keys (backup channels keep their own URLs)", ambiguousKeys))
+	}
+	urlsChanged := false
+	for id, xepgChannel := range dbChannels {
+		if url, ok := rewrites[channelMatchKey(xepgChannel.TvgID, xepgChannel.TvgName)]; ok && xepgChannel.URL != url {
+			xepgChannel.URL = url
+			dbChannels[id] = xepgChannel
+			Data.XEPG.Channels[id] = xepgChannel
+			urlsChanged = true
+		}
+	}
+	if urlsChanged {
+		if err = saveMapToJSONFile(System.File.XEPG, Data.XEPG.Channels); err != nil {
+			ShowError(err, 000)
+			return err
 		}
 	}
 
-	// Save updated XEPG database
-	err = saveMapToJSONFile(System.File.XEPG, Data.XEPG.Channels)
-	if err != nil {
-		ShowError(err, 000)
-		return err
-	}
-
-	var createNewID = func() (xepg string) {
-
-		var firstID = 0 //len(Data.XEPG.Channels)
-
-	newXEPGID:
-
-		if _, ok := Data.XEPG.Channels["x-ID."+strconv.FormatInt(int64(firstID), 10)]; ok {
-			firstID++
-			goto newXEPGID
-		}
-
-		xepg = "x-ID." + strconv.FormatInt(int64(firstID), 10)
-		return
-	}
-
-	var getFreeChannelNumber = func(startingNumber float64) (xChannelID string) {
-
-		sort.Float64s(allChannelNumbers)
-
+	// Monotonic ID scan: IDs are only ever added during a refresh, so the
+	// search never restarts from zero for each new channel.
+	nextXEPGID := 0
+	createNewID := func() string {
 		for {
-
-			if indexOfFloat64(startingNumber, allChannelNumbers) == -1 {
-				xChannelID = fmt.Sprintf("%g", startingNumber)
-				allChannelNumbers = append(allChannelNumbers, startingNumber)
-				return
+			id := "x-ID." + strconv.FormatInt(int64(nextXEPGID), 10)
+			nextXEPGID++
+			if _, ok := Data.XEPG.Channels[id]; !ok {
+				return id
 			}
-
-			startingNumber++
-
 		}
 	}
 
 	showInfo("XEPG:" + "Update database")
 
-	// Kanal mit fehlenden Kanalnummern löschen.  Delete channel with missing channel numbers
-	for id, dxc := range Data.XEPG.Channels {
-
-		var xepgChannel XEPGChannelStruct
-		err = json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
-		if err != nil {
-			return
+	// Delete channels with missing channel numbers, reserve every number
+	// in use, and renumber pre-existing duplicates (M31) so the emitted
+	// guide never carries two channels with the same ID. Active channels
+	// keep their number in priority; order is deterministic.
+	allocator := newChannelNumberAllocator()
+	sortedIDs := make([]string, 0, len(dbChannels))
+	for id := range dbChannels {
+		sortedIDs = append(sortedIDs, id)
+	}
+	sort.Slice(sortedIDs, func(i, j int) bool {
+		activeI, activeJ := dbChannels[sortedIDs[i]].XActive, dbChannels[sortedIDs[j]].XActive
+		if activeI != activeJ {
+			return activeI
 		}
-
+		return sortedIDs[i] < sortedIDs[j]
+	})
+	for _, id := range sortedIDs {
+		xepgChannel := dbChannels[id]
 		if len(xepgChannel.XChannelID) == 0 {
+			delete(dbChannels, id)
 			delete(Data.XEPG.Channels, id)
+			continue
 		}
-
-		if xChannelID, err := strconv.ParseFloat(xepgChannel.XChannelID, 64); err == nil {
-			allChannelNumbers = append(allChannelNumbers, xChannelID)
+		if allocator.reserve(xepgChannel.XChannelID) {
+			duplicate := xepgChannel.XChannelID
+			xepgChannel.XChannelID = allocator.freeNumber(Settings.MappingFirstChannel)
+			xepgChannel.TvgChno = xepgChannel.XChannelID
+			dbChannels[id] = xepgChannel
+			Data.XEPG.Channels[id] = xepgChannel
+			showInfo(fmt.Sprintf("XEPG:Duplicate channel number %s on %s (%s), renumbered to %s", duplicate, id, xepgChannel.XName, xepgChannel.XChannelID))
 		}
-
 	}
 
-	// Make a map of the db channels based on their previously downloaded attributes -- filename, group, title, etc
-	var xepgChannelsValuesMap = make(map[string]XEPGChannelStruct, System.UnfilteredChannelLimit)
-	for _, v := range Data.XEPG.Channels {
-		var channel XEPGChannelStruct
-		err = json.Unmarshal([]byte(mapToJSON(v)), &channel)
-		if err != nil {
-			return
-		}
-
-		if channel.TvgName == "" {
-			channel.TvgName = channel.Name
-		}
-
-		// Create consistent channel hash using URL as primary identifier
-		// Use TvgID when available, since names can change but IDs should remain stable
-		var hashInput string
-		if channel.TvgID != "" {
-			// Use TvgID when available for stable identification
-			hashInput = channel.URL + channel.TvgID + channel.FileM3UID
-		} else {
-			// Fall back to URL + FileM3UID only when TvgID is blank
-			hashInput = channel.URL + channel.FileM3UID
-		}
-		hash := md5.Sum([]byte(hashInput))
-		channelHash := hex.EncodeToString(hash[:])
-		xepgChannelsValuesMap[channelHash] = channel
+	// Primary identity map (hash) plus fallback identities (M26) and the
+	// shared indexes, all built once for the whole refresh (M29).
+	xepgChannelsValuesMap := make(map[string]XEPGChannelStruct, len(dbChannels))
+	for _, channel := range dbChannels {
+		xepgChannelsValuesMap[channelIdentityHash(channel.URL, channel.TvgID, channel.FileM3UID)] = channel
 	}
+	identityIndex := buildChannelIdentityIndex(dbChannels, streams)
+	inactiveURLs := inactiveStreamURLSet()
+	filters := decodeFilters()
+	xmltvIndex := buildXMLTVChannelIndex(Data.XMLTV.Mapping)
+	claimed := make(map[string]bool)
 
-	for _, dsa := range Data.Streams.Active {
-		var channelExists = false  // Entscheidet ob ein Kanal neu zu Datenbank hinzugefügt werden soll.  Decides whether a channel should be added to the database
-		var channelHasUUID = false // Überprüft, ob der Kanal (Stream) eindeutige ID's besitzt.  Checks whether the channel (stream) has unique IDs
-		var currentXEPGID string   // Aktuelle Datenbank ID (XEPG). Wird verwendet, um den Kanal in der Datenbank mit dem Stream der M3u zu aktualisieren. Current database ID (XEPG) Used to update the channel in the database with the stream of the M3u
+	for _, m3uChannel := range streams {
+		var channelExists = false
+		var channelHasUUID = false
+		var currentXEPGID string
 
-		var m3uChannel M3UChannelStructXEPG
-
-		err = json.Unmarshal([]byte(mapToJSON(dsa)), &m3uChannel)
-		if err != nil {
-			return
-		}
-
-		if m3uChannel.TvgName == "" {
-			m3uChannel.TvgName = m3uChannel.Name
-		}
-
-		// Try to find the channel based on matching all known values.  If that fails, then move to full channel scan
-		// Create consistent channel hash using URL as primary identifier
-		// Use TvgID when available, since names can change but IDs should remain stable
-		var hashInput string
-		if m3uChannel.TvgID != "" {
-			// Use TvgID when available for stable identification
-			hashInput = m3uChannel.URL + m3uChannel.TvgID + m3uChannel.FileM3UID
-		} else {
-			// Fall back to URL + FileM3UID only when TvgID is blank
-			hashInput = m3uChannel.URL + m3uChannel.FileM3UID
-		}
-		hash := md5.Sum([]byte(hashInput))
-		m3uChannelHash := hex.EncodeToString(hash[:])
-
+		m3uChannelHash := channelIdentityHash(m3uChannel.URL, m3uChannel.TvgID, m3uChannel.FileM3UID)
 		Data.Cache.Streams.Active = append(Data.Cache.Streams.Active, m3uChannelHash)
 
 		if val, ok := xepgChannelsValuesMap[m3uChannelHash]; ok {
 			channelExists = true
 			currentXEPGID = val.XEPG
-			if len(m3uChannel.UUIDValue) > 0 {
-				channelHasUUID = true
-			}
-		} else {
-			// XEPG Datenbank durchlaufen um nach dem Kanal zu suchen.  Run through the XEPG database to search for the channel (full scan)
-			for _, dxc := range xepgChannelsValuesMap {
-				if m3uChannel.FileM3UID == dxc.FileM3UID && !isInInactiveList(dxc.URL) {
-
-					dxc.FileM3UID = m3uChannel.FileM3UID
-					dxc.FileM3UName = m3uChannel.FileM3UName
-
-					// Vergleichen des Streams anhand einer UUID in der M3U mit dem Kanal in der Databank.  Compare the stream using a UUID in the M3U with the channel in the database
-					if len(dxc.UUIDValue) > 0 && len(m3uChannel.UUIDValue) > 0 {
-						if dxc.UUIDValue == m3uChannel.UUIDValue {
-
-							channelExists = true
-							channelHasUUID = true
-							currentXEPGID = dxc.XEPG
-							break
-
-						}
-					}
-				}
-
-			}
+			channelHasUUID = len(m3uChannel.UUIDValue) > 0
+		} else if val, ok := identityIndex.lookup(m3uChannel, claimed, inactiveURLs); ok {
+			// Hash changed (URL rotation, tvg-id change, provider
+			// re-added) but a unique fallback identity matched: keep
+			// the stored channel, its number and its mapping.
+			channelExists = true
+			currentXEPGID = val.XEPG
+			channelHasUUID = len(m3uChannel.UUIDValue) > 0 && m3uChannel.UUIDValue == val.UUIDValue
+			showInfo(fmt.Sprintf("XEPG:Channel %s (%s) matched by fallback identity after provider change", currentXEPGID, val.XName))
 		}
 
 		switch channelExists {
 
 		case true:
-			// Bereits vorhandener Kanal
-			var xepgChannel XEPGChannelStruct
-			err = json.Unmarshal([]byte(mapToJSON(Data.XEPG.Channels[currentXEPGID])), &xepgChannel)
-			if err != nil {
-				return
-			}
+			claimed[currentXEPGID] = true
+			xepgChannel := dbChannels[currentXEPGID]
 
-			// IMPORTANT: Skip updates for manually deactivated channels
-			// If user has deactivated a channel, respect that choice during updates
-			if !xepgChannel.XActive {
-				showInfo(fmt.Sprintf("XEPG:Skipping update for deactivated channel: %s (%s)", currentXEPGID, xepgChannel.XName))
-				continue // Skip to next channel, don't update deactivated channels
-			}
-
-			// Update existing channel - since we found it via hash, it's the same logical channel
-			if xepgChannel.TvgName == "" {
-				xepgChannel.TvgName = xepgChannel.Name
-			}
-
-			// PRESERVE manual channel number assignments
-			// Don't overwrite XChannelID/TvgChno for existing channels
-			// User's manual channel number settings should be respected
-
-			// Always update streaming URL
+			// Identity fields always follow the provider, including for
+			// manually deactivated channels: without this, cleanup
+			// recomputes the old hash, finds no matching stream and
+			// deletes a deactivated channel whose URL merely rotated.
+			// Activation, mapping, number and names are not touched here.
 			xepgChannel.URL = m3uChannel.URL
-
-			// Update Live Event status
-			if m3uChannel.LiveEvent == "true" {
-				xepgChannel.Live = true
+			xepgChannel.FileM3UID = m3uChannel.FileM3UID
+			xepgChannel.FileM3UName = m3uChannel.FileM3UName
+			xepgChannel.FileM3UPath = m3uChannel.FileM3UPath
+			xepgChannel.GroupTitle = m3uChannel.GroupTitle
+			if m3uChannel.TvgID != "" {
+				xepgChannel.TvgID = m3uChannel.TvgID
 			}
-
-			// Update the ChannelUniqueID to new hash value
+			if len(m3uChannel.UUIDValue) > 0 {
+				xepgChannel.UUIDKey = m3uChannel.UUIDKey
+				xepgChannel.UUIDValue = m3uChannel.UUIDValue
+			}
+			// Live is recomputed in both directions (M28): a channel
+			// the provider no longer flags as a live event stops being
+			// treated as one.
+			xepgChannel.Live = m3uChannel.LiveEvent == "true"
 			xepgChannel.ChannelUniqueID = m3uChannelHash
+
+			if !xepgChannel.XActive {
+				// Respect manual deactivation; identity was refreshed
+				// above so the channel survives cleanup.
+				dbChannels[currentXEPGID] = xepgChannel
+				Data.XEPG.Channels[currentXEPGID] = xepgChannel
+				continue
+			}
 
 			// Update channel name - for Live Events, allow name updates even without UUID
 			if channelHasUUID {
-				programData, _ := getProgramData(xepgChannel)
-				if xepgChannel.XUpdateChannelName || strings.Contains(xepgChannel.TvgID, "threadfin-") || (m3uChannel.LiveEvent == "true" && len(programData.Program) <= 3) {
+				if xepgChannel.XUpdateChannelName || strings.Contains(xepgChannel.TvgID, "threadfin-") {
 					xepgChannel.XName = m3uChannel.Name
-					xepgChannel.TvgName = m3uChannel.TvgName // Also update TvgName for Live Events
+					xepgChannel.TvgName = m3uChannel.TvgName
+				} else if m3uChannel.LiveEvent == "true" {
+					programData, _ := getProgramData(xepgChannel)
+					if len(programData.Program) <= 3 {
+						xepgChannel.XName = m3uChannel.Name
+						xepgChannel.TvgName = m3uChannel.TvgName
+					}
 				}
 			} else if m3uChannel.LiveEvent == "true" {
-				// For Live Events without UUID, still allow name updates since they change frequently
 				xepgChannel.XName = m3uChannel.Name
 				xepgChannel.TvgName = m3uChannel.TvgName
 			}
 
-			// For Live Event channels, ensure they use Live Event EPG if they have insufficient program data
-			if m3uChannel.LiveEvent == "true" && xepgChannel.Live {
+			// Dummy PPV guide only when the live channel has no real
+			// mapping (M28): a manual mapping to a sparse real EPG is
+			// never overwritten.
+			if xepgChannel.Live && !hasRealMapping(xepgChannel) {
 				programData, _ := getProgramData(xepgChannel)
-				if len(programData.Program) <= 3 {
+				if shouldApplyDummyPPV(xepgChannel, true, len(programData.Program)) {
 					showInfo(fmt.Sprintf("XEPG: Updating Live Event channel to use Live EPG: %s", xepgChannel.XName))
 					xepgChannel.XmltvFile = "Threadfin Dummy"
 					xepgChannel.XMapping = "PPV"
 				}
 			}
 
-			// Update channel logo
 			if xepgChannel.XUpdateChannelIcon {
-				var imgc = Data.Cache.Images
-				xepgChannel.TvgLogo = imgc.Image.GetURL(m3uChannel.TvgLogo, Settings.HttpThreadfinDomain, Settings.Port, Settings.ForceHttps, Settings.HttpsPort, Settings.HttpsThreadfinDomain)
+				xepgChannel.TvgLogo = imageURL(m3uChannel.TvgLogo)
 			}
 
-			// PRESERVE XActive status - don't change user's activation choice
-			// The XActive field is NOT updated here, preserving user's manual setting
-
+			dbChannels[currentXEPGID] = xepgChannel
 			Data.XEPG.Channels[currentXEPGID] = xepgChannel
 
 		case false:
 			// Neuer Kanal
 			var firstFreeNumber float64 = Settings.MappingFirstChannel
-			// Check channel start number from Group Filter
-			filters := []FilterStruct{}
-			for _, filter := range Settings.Filter {
-				filter_json, _ := json.Marshal(filter)
-				f := FilterStruct{}
-				json.Unmarshal(filter_json, &f)
-				filters = append(filters, f)
-			}
-
 			for _, filter := range filters {
 				if m3uChannel.GroupTitle == filter.Filter {
-					start_num, _ := strconv.ParseFloat(filter.StartingNumber, 64)
-					firstFreeNumber = start_num
+					startNum, _ := strconv.ParseFloat(filter.StartingNumber, 64)
+					firstFreeNumber = startNum
 				}
 			}
 
 			var xepg = createNewID()
-			var xChannelID string
-
-			if m3uChannel.TvgChno == "" {
-				xChannelID = getFreeChannelNumber(firstFreeNumber)
-			} else {
-				xChannelID = m3uChannel.TvgChno
+			// Provider number is taken only when free (M31).
+			xChannelID, collision := allocator.claimProviderNumber(m3uChannel.TvgChno, firstFreeNumber)
+			if collision {
+				showInfo(fmt.Sprintf("XEPG:Provider channel number %s for %s already in use, assigned %s", m3uChannel.TvgChno, m3uChannel.Name, xChannelID))
 			}
 
 			var newChannel XEPGChannelStruct
@@ -668,84 +1204,40 @@ func createXEPGDatabase() (err error) {
 			newChannel.TvgName = m3uChannel.TvgName
 			newChannel.URL = m3uChannel.URL
 			newChannel.Live, _ = strconv.ParseBool(m3uChannel.LiveEvent)
+			newChannel.XGroupTitle = m3uChannel.GroupTitle
 
-			for file, xmltvChannels := range Data.XMLTV.Mapping {
-				channelsMap, ok := xmltvChannels.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				if channel, ok := channelsMap[m3uChannel.TvgID]; ok {
-					filters := []FilterStruct{}
-					for _, filter := range Settings.Filter {
-						filter_json, _ := json.Marshal(filter)
-						f := FilterStruct{}
-						json.Unmarshal(filter_json, &f)
-						filters = append(filters, f)
-					}
-					for _, filter := range filters {
-						if newChannel.GroupTitle == filter.Filter {
-							category := &Category{}
-							category.Value = filter.Category
-							category.Lang = "en"
-							newChannel.XCategory = filter.Category
-						}
-					}
-
-					chmap, okk := channel.(map[string]interface{})
-					if !okk {
-						continue
-					}
-
-					if channelID, ok := chmap["id"].(string); ok {
-						newChannel.XmltvFile = file
-						newChannel.XMapping = channelID
-						newChannel.XActive = true
-						if newChannel.Live {
-							showInfo(fmt.Sprintf("XEPG:New live channel created (active): %s (%s)", newChannel.Name, newChannel.XGroupTitle))
-						} else {
-							showInfo(fmt.Sprintf("XEPG:New channel created (active): %s (%s)", newChannel.Name, newChannel.XGroupTitle))
-						}
-
-						// Falls in der XMLTV Datei ein Logo existiert, wird dieses verwendet. Falls nicht, dann das Logo aus der M3U Datei
-						/*if icon, ok := chmap["icon"].(string); ok {
-							if len(icon) > 0 {
-								newChannel.TvgLogo = icon
-							}
-						}*/
-
-						break
-
-					}
-
-				}
-
+			if file, channelID, ok := xmltvIndex.lookup(m3uChannel.TvgID); ok {
+				newChannel.XCategory = applyFilterCategory(newChannel.GroupTitle, newChannel.XCategory, filters, false)
+				newChannel.XmltvFile = file
+				newChannel.XMapping = channelID
+				newChannel.XActive = true
+				showInfo(fmt.Sprintf("XEPG:New channel created (active): %s (%s)", newChannel.Name, newChannel.XGroupTitle))
 			}
 
-			programData, _ := getProgramData(newChannel)
-
-			if newChannel.Live && len(programData.Program) <= 3 {
-				newChannel.XmltvFile = "Threadfin Dummy"
-				newChannel.XMapping = "PPV"
-				newChannel.XActive = true
-				showInfo(fmt.Sprintf("XEPG:New live channel created (active): %s (%s)", newChannel.Name, newChannel.XGroupTitle))
+			if newChannel.Live && !hasRealMapping(newChannel) {
+				programData, _ := getProgramData(newChannel)
+				if shouldApplyDummyPPV(newChannel, true, len(programData.Program)) {
+					newChannel.XmltvFile = "Threadfin Dummy"
+					newChannel.XMapping = "PPV"
+					newChannel.XActive = true
+					showInfo(fmt.Sprintf("XEPG:New live channel created (active): %s (%s)", newChannel.Name, newChannel.XGroupTitle))
+				}
 			}
 
 			if len(m3uChannel.UUIDKey) > 0 {
 				newChannel.UUIDKey = m3uChannel.UUIDKey
 				newChannel.UUIDValue = m3uChannel.UUIDValue
-			} else {
-				newChannel.UUIDKey = ""
-				newChannel.UUIDValue = ""
 			}
 
 			newChannel.XName = m3uChannel.Name
-			newChannel.XGroupTitle = m3uChannel.GroupTitle
 			newChannel.XEPG = xepg
 			newChannel.TvgChno = xChannelID
 			newChannel.XChannelID = xChannelID
 			newChannel.ChannelUniqueID = m3uChannelHash
 			Data.XEPG.Channels[xepg] = newChannel
+			dbChannels[xepg] = newChannel
 			xepgChannelsValuesMap[m3uChannelHash] = newChannel
+			claimed[xepg] = true
 
 		}
 	}
@@ -760,12 +1252,75 @@ func createXEPGDatabase() (err error) {
 	return
 }
 
+// backupStreamIndex indexes active streams by name for backup-channel
+// resolution, built once per mapping pass. The previous code re-scanned
+// and re-decoded every active stream for every channel carrying a backup
+// name. Exact names win; a case/accent-insensitive match is used only
+// when it is unambiguous. Duplicate exact names keep the historical
+// last-stream-wins behaviour.
+type backupStreamIndex struct {
+	exact      map[string]*BackupStream
+	normalized map[string]*BackupStream
+	ambiguous  map[string]bool
+}
+
+func buildBackupStreamIndex() *backupStreamIndex {
+	index := &backupStreamIndex{
+		exact:      make(map[string]*BackupStream),
+		normalized: make(map[string]*BackupStream),
+		ambiguous:  make(map[string]bool),
+	}
+	normalizedNames := make(map[string]string)
+	for _, stream := range Data.Streams.Active {
+		var m3uChannel M3UChannelStructXEPG
+		if err := json.Unmarshal([]byte(mapToJSON(stream)), &m3uChannel); err != nil {
+			continue
+		}
+		if m3uChannel.TvgName == "" {
+			m3uChannel.TvgName = m3uChannel.Name
+		}
+		name := strings.TrimSpace(m3uChannel.TvgName)
+		if name == "" {
+			continue
+		}
+		backup := &BackupStream{PlaylistID: m3uChannel.FileM3UID, URL: m3uChannel.URL}
+		index.exact[name] = backup
+		key := normalizeEPGKey(name)
+		if previous, exists := normalizedNames[key]; exists && previous != name {
+			index.ambiguous[key] = true
+		} else {
+			normalizedNames[key] = name
+			index.normalized[key] = backup
+		}
+	}
+	return index
+}
+
+func (index *backupStreamIndex) lookup(name string) *BackupStream {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "-" || index == nil {
+		return nil
+	}
+	if backup, ok := index.exact[name]; ok {
+		return backup
+	}
+	key := normalizeEPGKey(name)
+	if index.ambiguous[key] {
+		return nil
+	}
+	return index.normalized[key]
+}
+
 // Kanäle automatisch zuordnen und das Mapping überprüfen
 func mapping() (err error) {
 	if xepgWipeGuardBlocked(len(Data.XEPG.Channels), len(Data.Cache.Streams.Active), Data.XEPG.Channels == nil) {
 		return fmt.Errorf("XEPG mapping aborted: no active streams collected while the database holds %d channels, keeping the existing mapping untouched", len(Data.XEPG.Channels))
 	}
 	showInfo("XEPG:" + "Map channels")
+
+	filters := decodeFilters()
+	xmltvIndex := buildXMLTVChannelIndex(Data.XMLTV.Mapping)
+	var backupIndex *backupStreamIndex // built lazily, only if a channel names a backup
 
 	for xepg, dxc := range Data.XEPG.Channels {
 
@@ -780,94 +1335,40 @@ func mapping() (err error) {
 		}
 
 		if (xepgChannel.XBackupChannel1 != "" && xepgChannel.XBackupChannel1 != "-") || (xepgChannel.XBackupChannel2 != "" && xepgChannel.XBackupChannel2 != "-") || (xepgChannel.XBackupChannel3 != "" && xepgChannel.XBackupChannel3 != "-") {
-			for _, stream := range Data.Streams.Active {
-				var m3uChannel M3UChannelStructXEPG
-
-				err = json.Unmarshal([]byte(mapToJSON(stream)), &m3uChannel)
-				if err != nil {
-					return err
-				}
-
-				if m3uChannel.TvgName == "" {
-					m3uChannel.TvgName = m3uChannel.Name
-				}
-
-				backup_channel1 := strings.Trim(xepgChannel.XBackupChannel1, " ")
-				if m3uChannel.TvgName == backup_channel1 {
-					xepgChannel.BackupChannel1 = &BackupStream{PlaylistID: m3uChannel.FileM3UID, URL: m3uChannel.URL}
-				}
-
-				backup_channel2 := strings.Trim(xepgChannel.XBackupChannel2, " ")
-				if m3uChannel.TvgName == backup_channel2 {
-					xepgChannel.BackupChannel2 = &BackupStream{PlaylistID: m3uChannel.FileM3UID, URL: m3uChannel.URL}
-				}
-
-				backup_channel3 := strings.Trim(xepgChannel.XBackupChannel3, " ")
-				if m3uChannel.TvgName == backup_channel3 {
-					xepgChannel.BackupChannel3 = &BackupStream{PlaylistID: m3uChannel.FileM3UID, URL: m3uChannel.URL}
-				}
+			if backupIndex == nil {
+				backupIndex = buildBackupStreamIndex()
+			}
+			if backup := backupIndex.lookup(xepgChannel.XBackupChannel1); backup != nil {
+				xepgChannel.BackupChannel1 = backup
+			}
+			if backup := backupIndex.lookup(xepgChannel.XBackupChannel2); backup != nil {
+				xepgChannel.BackupChannel2 = backup
+			}
+			if backup := backupIndex.lookup(xepgChannel.XBackupChannel3); backup != nil {
+				xepgChannel.BackupChannel3 = backup
 			}
 		}
 
-		// Automatische Mapping für neue Kanäle. Wird nur ausgeführt, wenn der Kanal deaktiviert ist und keine XMLTV Datei und kein XMLTV Kanal zugeordnet ist.
-		if !xepgChannel.XActive {
-			// Werte kann "-" sein, deswegen len < 1
-			if len(xepgChannel.XmltvFile) < 1 {
-
-				var tvgID = xepgChannel.TvgID
-
+		// Auto-mapping for inactive, unmapped channels. "-" left by a
+		// previous failed attempt is retried (M27): a channel created
+		// before its XMLTV source existed, or before the provider
+		// published its tvg-id, maps as soon as a match appears instead
+		// of staying unmapped forever. Matching is case/accent
+		// insensitive when unambiguous. A successful auto-map activates
+		// the channel, exactly like the new-channel path; an active
+		// channel left unmapped by hand is never touched (shouldAutoMap).
+		if shouldAutoMap(xepgChannel) {
+			if file, channelID, ok := xmltvIndex.lookup(xepgChannel.TvgID); ok {
+				xepgChannel.XCategory = applyFilterCategory(xepgChannel.GroupTitle, xepgChannel.XCategory, filters, false)
+				xepgChannel.XmltvFile = file
+				xepgChannel.XMapping = channelID
+				xepgChannel.XActive = true
+				showInfo(fmt.Sprintf("XEPG:Auto-mapped channel %s (%s) to %s/%s and activated it", xepg, xepgChannel.XName, file, channelID))
+			} else {
 				xepgChannel.XmltvFile = "-"
 				xepgChannel.XMapping = "-"
-
-				Data.XEPG.Channels[xepg] = xepgChannel
-				for file, xmltvChannels := range Data.XMLTV.Mapping {
-					channelsMap, ok := xmltvChannels.(map[string]interface{})
-					if !ok {
-						continue
-					}
-					if channel, ok := channelsMap[tvgID]; ok {
-
-						filters := []FilterStruct{}
-						for _, filter := range Settings.Filter {
-							filter_json, _ := json.Marshal(filter)
-							f := FilterStruct{}
-							json.Unmarshal(filter_json, &f)
-							filters = append(filters, f)
-						}
-						for _, filter := range filters {
-							if xepgChannel.GroupTitle == filter.Filter {
-								category := &Category{}
-								category.Value = filter.Category
-								category.Lang = "en"
-								xepgChannel.XCategory = filter.Category
-							}
-						}
-
-						chmap, okk := channel.(map[string]interface{})
-						if !okk {
-							continue
-						}
-
-						if channelID, ok := chmap["id"].(string); ok {
-							xepgChannel.XmltvFile = file
-							xepgChannel.XMapping = channelID
-
-							// Falls in der XMLTV Datei ein Logo existiert, wird dieses verwendet. Falls nicht, dann das Logo aus der M3U Datei
-							/*if icon, ok := chmap["icon"].(string); ok {
-								if len(icon) > 0 {
-									xepgChannel.TvgLogo = icon
-								}
-							}*/
-
-							Data.XEPG.Channels[xepg] = xepgChannel
-							break
-
-						}
-
-					}
-
-				}
 			}
+			Data.XEPG.Channels[xepg] = xepgChannel
 		}
 
 		// Überprüfen, ob die zugeordneten XMLTV Dateien und Kanäle noch existieren.
@@ -876,64 +1377,21 @@ func mapping() (err error) {
 			var mapping = xepgChannel.XMapping
 			var file = xepgChannel.XmltvFile
 
-			if file != "Threadfin Dummy" && !xepgChannel.Live {
-
+			// Category from the group filter, unless the mapped XMLTV
+			// channel no longer exists (then the mapping is left as-is
+			// for the user to fix, as before).
+			mappingExists := file == "Threadfin Dummy" || xepgChannel.Live
+			if !mappingExists {
 				if value, ok := Data.XMLTV.Mapping[file].(map[string]interface{}); ok {
-
-					if channel, ok := value[mapping].(map[string]interface{}); ok {
-
-						filters := []FilterStruct{}
-						for _, filter := range Settings.Filter {
-							filter_json, _ := json.Marshal(filter)
-							f := FilterStruct{}
-							json.Unmarshal(filter_json, &f)
-							filters = append(filters, f)
-						}
-						for _, filter := range filters {
-							if xepgChannel.GroupTitle == filter.Filter {
-								category := &Category{}
-								category.Value = filter.Category
-								category.Lang = "en"
-								if xepgChannel.XCategory == "" {
-									xepgChannel.XCategory = filter.Category
-								}
-							}
-						}
-
-						// Kanallogo aktualisieren
-						if logo, ok := channel["icon"].(string); ok {
-
-							if xepgChannel.XUpdateChannelIcon && len(logo) > 0 {
-								/*var imgc = Data.Cache.Images
-								xepgChannel.TvgLogo = imgc.Image.GetURL(logo, Settings.HttpThreadfinDomain, Settings.Port, Settings.ForceHttps, Settings.HttpsPort, Settings.HttpsThreadfinDomain)*/
-							}
-
-						}
-
-					}
-
-				}
-
-			} else {
-				// Loop through dummy channels and assign the filter info
-				filters := []FilterStruct{}
-				for _, filter := range Settings.Filter {
-					filter_json, _ := json.Marshal(filter)
-					f := FilterStruct{}
-					json.Unmarshal(filter_json, &f)
-					filters = append(filters, f)
-				}
-				for _, filter := range filters {
-					if xepgChannel.GroupTitle == filter.Filter {
-						category := &Category{}
-						category.Value = filter.Category
-						category.Lang = "en"
-						if xepgChannel.XCategory == "" {
-							xepgChannel.XCategory = filter.Category
-						}
+					if _, ok := value[mapping].(map[string]interface{}); ok {
+						mappingExists = true
 					}
 				}
 			}
+			if mappingExists {
+				xepgChannel.XCategory = applyFilterCategory(xepgChannel.GroupTitle, xepgChannel.XCategory, filters, true)
+			}
+
 			if len(xepgChannel.XmltvFile) == 0 {
 				xepgChannel.XmltvFile = "-"
 			}
@@ -956,12 +1414,81 @@ func mapping() (err error) {
 	return
 }
 
+// compressGZIPFileAtomic compresses sourcePath onto targetPath via a
+// temporary file in the same directory, renamed into place only once the
+// gzip stream is fully written and closed. Readers of the .gz therefore
+// always see either the previous complete guide or the new one, and
+// close/flush errors are reported instead of dropped (M24).
+func compressGZIPFileAtomic(sourcePath, targetPath string) (err error) {
+	in, err := os.Open(sourcePath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(targetPath)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	perm := os.FileMode(0644)
+	if info, statErr := os.Stat(targetPath); statErr == nil {
+		perm = info.Mode().Perm()
+	}
+	if err = tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+
+	gw := gzip.NewWriter(tmp)
+	if _, err = io.Copy(gw, in); err != nil {
+		gw.Close()
+		tmp.Close()
+		return err
+	}
+	if err = gw.Close(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmpName, targetPath); err != nil {
+		return err
+	}
+	if d, openErr := os.Open(dir); openErr == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
+func xmlAttrEscape(value string) string {
+	var buf bytes.Buffer
+	xml.EscapeText(&buf, []byte(value))
+	return buf.String()
+}
+
+// channelEmittedInGuide is the single predicate deciding whether a
+// channel appears in the generated guide; programmes are emitted for
+// exactly the same set (previously programmes could be emitted for a
+// channel that had been omitted).
+func channelEmittedInGuide(channel XEPGChannelStruct) bool {
+	if !channel.XActive || channel.XHideChannel {
+		return false
+	}
+	return channel.XName != "" || (Settings.XepgReplaceChannelTitle && channel.XMapping == "PPV")
+}
+
 // XMLTV Datei erstellen
 func createXMLTVFile() (err error) {
-
-	// Image Cache
-	// 4edd81ab7c368208cc6448b615051b37.jpg
-	var imgc = Data.Cache.Images
 
 	Data.Cache.ImagesFiles = []string{}
 	Data.Cache.ImagesURLS = []string{}
@@ -981,96 +1508,136 @@ func createXMLTVFile() (err error) {
 	}
 
 	if len(Data.XMLTV.Files) == 0 && len(Data.Streams.Active) == 0 {
-		Data.XEPG.Channels = make(map[string]interface{})
-		return
+		// Nothing to generate from: keep the previous guide and the
+		// channel database untouched instead of wiping the database in
+		// memory (a later save would have persisted the wipe).
+		showInfo("XEPG:" + "No XMLTV files and no active streams, keeping the existing guide")
+		return nil
 	}
 
 	showInfo("XEPG:" + fmt.Sprintf("Create XMLTV file (%s)", System.File.XML))
 
-	// Stream XML to disk to avoid huge memory usage
-	xmlFile, err := os.Create(System.File.XML)
+	// Stream the guide to a temporary file in the same directory and
+	// rename it over the served file only once complete (M24): a
+	// Plex/Jellyfin fetch during generation keeps reading the previous
+	// complete guide, and the gzip step below can never compress a
+	// still-buffered, truncated XML file.
+	dir := filepath.Dir(System.File.XML)
+	xmlFile, err := os.CreateTemp(dir, "."+filepath.Base(System.File.XML)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	defer xmlFile.Close()
-	writer := bufio.NewWriterSize(xmlFile, 1<<20) // 1MB buffer
-	defer writer.Flush()
+	tmpPath := xmlFile.Name()
+	published := false
+	defer func() {
+		xmlFile.Close()
+		if !published {
+			os.Remove(tmpPath)
+		}
+	}()
 
-	var xepgXML XMLTV
-
-	xepgXML.Generator = System.Name
-
-	if System.Branch == "main" {
-		xepgXML.Source = fmt.Sprintf("%s - %s", System.Name, System.Version)
-	} else {
-		xepgXML.Source = fmt.Sprintf("%s - %s.%s", System.Name, System.Version, System.Build)
+	perm := os.FileMode(0644)
+	if info, statErr := os.Stat(System.File.XML); statErr == nil {
+		perm = info.Mode().Perm()
+	}
+	if err = xmlFile.Chmod(perm); err != nil {
+		return err
 	}
 
-	var tmpProgram = &XMLTV{}
+	writer := bufio.NewWriterSize(xmlFile, 1<<20) // 1MB buffer
+
+	var generator = System.Name
+	var source string
+	if System.Branch == "main" {
+		source = fmt.Sprintf("%s - %s", System.Name, System.Version)
+	} else {
+		source = fmt.Sprintf("%s - %s.%s", System.Name, System.Version, System.Build)
+	}
 
 	if _, err = writer.WriteString(xml.Header); err != nil {
 		return err
 	}
-	if _, err = writer.WriteString("<tv>\n"); err != nil {
-		return err
-	}
-
-	if _, err = writer.WriteString(fmt.Sprintf("  <generator>%s</generator>\n", xepgXML.Generator)); err != nil {
-		return err
-	}
-	if _, err = writer.WriteString(fmt.Sprintf("  <source>%s</source>\n", xepgXML.Source)); err != nil {
+	// Standard XMLTV root attributes instead of non-schema
+	// <generator>/<source> child elements.
+	if _, err = writer.WriteString(fmt.Sprintf("<tv generator-info-name=\"%s\" source-info-name=\"%s\">\n", xmlAttrEscape(generator), xmlAttrEscape(source))); err != nil {
 		return err
 	}
 
 	type channelEntry struct {
-		idx int
-		ch  XEPGChannelStruct
+		ch XEPGChannelStruct
 	}
 	var entries []channelEntry
 
 	for _, dxc := range Data.XEPG.Channels {
 		var xepgChannel XEPGChannelStruct
-		err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
-		if err == nil {
-			entries = append(entries, channelEntry{idx: len(entries), ch: xepgChannel})
+		if err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel); err == nil {
+			if xepgChannel.TvgName == "" {
+				xepgChannel.TvgName = xepgChannel.Name
+			}
+			if xepgChannel.XName == "" {
+				xepgChannel.XName = xepgChannel.TvgName
+			}
+			entries = append(entries, channelEntry{ch: xepgChannel})
 		}
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
+	sort.SliceStable(entries, func(i, j int) bool {
 		chI := entries[i].ch.TvgChno
 		chJ := entries[j].ch.TvgChno
 
 		numI, errI := strconv.ParseFloat(chI, 64)
 		numJ, errJ := strconv.ParseFloat(chJ, 64)
 
-		if errI == nil && errJ == nil {
+		if errI == nil && errJ == nil && numI != numJ {
 			return numI < numJ
 		}
-
-		if errI == nil && errJ != nil {
-			return true
+		if (errI == nil) != (errJ == nil) {
+			return errI == nil
 		}
-		if errI != nil && errJ == nil {
-			return false
+		if entries[i].ch.XChannelID != entries[j].ch.XChannelID {
+			return entries[i].ch.XChannelID < entries[j].ch.XChannelID
 		}
-
-		return chI < chJ
+		return entries[i].ch.XEPG < entries[j].ch.XEPG
 	})
 
 	for _, e := range entries {
 		xepgChannel := e.ch
-		if xepgChannel.TvgName == "" {
-			xepgChannel.TvgName = xepgChannel.Name
+		if channelEmittedInGuide(xepgChannel) {
+			channel := Channel{ID: xepgChannel.XChannelID, Icon: Icon{Src: imageURL(xepgChannel.TvgLogo)}, DisplayName: []DisplayName{{Value: xepgChannel.XName}}, Active: xepgChannel.XActive, Live: xepgChannel.Live}
+			channelBytes, marshalErr := xml.MarshalIndent(channel, "  ", "    ")
+			if marshalErr != nil {
+				showDebug(fmt.Sprintf("XEPG:Skipping channel %s in guide: %s", xepgChannel.XChannelID, marshalErr), 2)
+				continue
+			}
+			if _, err = writer.Write(channelBytes); err != nil {
+				return err
+			}
+			if _, err = writer.WriteString("\n"); err != nil {
+				return err
+			}
 		}
-		if xepgChannel.XName == "" {
-			xepgChannel.XName = xepgChannel.TvgName
-		}
+	}
 
-		if xepgChannel.XActive && !xepgChannel.XHideChannel {
-			if (Settings.XepgReplaceChannelTitle && xepgChannel.XMapping == "PPV") || xepgChannel.XName != "" {
-				channel := Channel{ID: xepgChannel.XChannelID, Icon: Icon{Src: imgc.Image.GetURL(xepgChannel.TvgLogo, Settings.HttpThreadfinDomain, Settings.Port, Settings.ForceHttps, Settings.HttpsPort, Settings.HttpsThreadfinDomain)}, DisplayName: []DisplayName{{Value: xepgChannel.XName}}, Active: xepgChannel.XActive, Live: xepgChannel.Live}
-				bytes, _ := xml.MarshalIndent(channel, "  ", "    ")
-				if _, err = writer.Write(bytes); err != nil {
+	var channelsWithoutPrograms, programErrors int
+	for _, e := range entries {
+		xepgChannel := e.ch
+		if channelEmittedInGuide(xepgChannel) {
+			tmpProgram, programErr := getProgramData(xepgChannel)
+			if programErr != nil {
+				programErrors++
+				showDebug("XEPG:"+fmt.Sprintf("Error: %s", programErr), 3)
+				continue
+			}
+			if len(tmpProgram.Program) == 0 {
+				channelsWithoutPrograms++
+			}
+			for _, program := range tmpProgram.Program {
+				programBytes, marshalErr := xml.MarshalIndent(program, "  ", "    ")
+				if marshalErr != nil {
+					showDebug(fmt.Sprintf("XEPG:Skipping programme on channel %s: %s", xepgChannel.XChannelID, marshalErr), 2)
+					continue
+				}
+				if _, err = writer.Write(programBytes); err != nil {
 					return err
 				}
 				if _, err = writer.WriteString("\n"); err != nil {
@@ -1080,152 +1647,258 @@ func createXMLTVFile() (err error) {
 		}
 	}
 
-	for _, e := range entries {
-		xepgChannel := e.ch
-		if xepgChannel.XActive && !xepgChannel.XHideChannel {
-			*tmpProgram, err = getProgramData(xepgChannel)
-			if err == nil {
-				for _, p := range tmpProgram.Program {
-					bytes, _ := xml.MarshalIndent(p, "  ", "    ")
-					if _, err = writer.Write(bytes); err != nil {
-						return err
-					}
-					if _, err = writer.WriteString("\n"); err != nil {
-						return err
-					}
-				}
-			} else {
-				showDebug("XEPG:"+fmt.Sprintf("Error: %s", err), 3)
-			}
-		}
+	// Visible summary instead of a silent hole in the guide (M30).
+	if channelsWithoutPrograms > 0 || programErrors > 0 {
+		showInfo(fmt.Sprintf("XEPG:Guide generated with %d active channels without programmes and %d programme errors", channelsWithoutPrograms, programErrors))
 	}
 
-	// Close tv root
 	if _, err = writer.WriteString("</tv>\n"); err != nil {
 		return err
 	}
 
+	// Flush, sync and close are all checked before anything is
+	// published or compressed (M24).
+	if err = writer.Flush(); err != nil {
+		return err
+	}
+	if err = xmlFile.Sync(); err != nil {
+		return err
+	}
+	if err = xmlFile.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmpPath, System.File.XML); err != nil {
+		return err
+	}
+	published = true
+	if d, openErr := os.Open(dir); openErr == nil {
+		d.Sync()
+		d.Close()
+	}
+
 	showInfo("XEPG:" + fmt.Sprintf("Compress XMLTV file (%s)", System.Compressed.GZxml))
-	if err = compressGZIPFile(System.File.XML, System.Compressed.GZxml); err != nil {
+	if err = compressGZIPFileAtomic(System.File.XML, System.Compressed.GZxml); err != nil {
 		return err
 	}
 
 	return
 }
 
+// parseProgramTime parses the two XMLTV timestamp forms providers use.
+// ok=false means "unknown form": the programme is kept as-is rather than
+// dropped on a format guess.
+func parseProgramTime(value string) (parsed time.Time, ok bool) {
+	for _, layout := range []string{"20060102150405 -0700", "20060102150405"} {
+		if t, err := time.Parse(layout, strings.TrimSpace(value)); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // Programmdaten erstellen (createXMLTVFile)
 func getProgramData(xepgChannel XEPGChannelStruct) (xepgXML XMLTV, err error) {
-	var xmltvFile = System.Folder.Data + xepgChannel.XmltvFile
 	var channelID = xepgChannel.XMapping
 
 	var xmltv XMLTV
 
-	if strings.Contains(xmltvFile, "Threadfin Dummy") {
+	if xepgChannel.XmltvFile == "Threadfin Dummy" {
 		xmltv = createDummyProgram(xepgChannel)
+	} else if isUnmappedMapping(xepgChannel.XmltvFile, xepgChannel.XMapping) {
+		return xepgXML, nil
 	} else {
-		if xepgChannel.XmltvFile != "" {
-			err = getLocalXMLTV(xmltvFile, &xmltv)
-			if err != nil {
-				return
-			}
+		// The mapping value is a file name inside the data folder, never
+		// a path: refuse traversal out of it.
+		if xepgChannel.XmltvFile != filepath.Base(xepgChannel.XmltvFile) {
+			return xepgXML, fmt.Errorf("invalid XMLTV file name in mapping: %s", xepgChannel.XmltvFile)
+		}
+		if err = getLocalXMLTV(System.Folder.Data+xepgChannel.XmltvFile, &xmltv); err != nil {
+			return xepgXML, err
 		}
 	}
 
-	for _, xmltvProgram := range xmltv.Program {
-		if xmltvProgram.Channel == channelID {
-			var program = &Program{}
+	// Programmes for this channel come from the per-file index built at
+	// parse time (M29), not from scanning every programme in the file.
+	programs := xmltv.programsByChannel[channelID]
+	if xmltv.programsByChannel == nil {
+		buildProgramIndex(&xmltv)
+		programs = xmltv.programsByChannel[channelID]
+	}
 
-			// Channel ID
-			program.Channel = xepgChannel.XChannelID
-			program.Start = xmltvProgram.Start
-			program.Stop = xmltvProgram.Stop
-
-			// Title
-			if len(xmltvProgram.Title) > 0 {
-				if !Settings.EnableNonAscii {
-					xmltvProgram.Title[0].Value = strings.TrimSpace(strings.Map(func(r rune) rune {
-						if r > unicode.MaxASCII {
-							return -1
-						}
-						return r
-					}, xmltvProgram.Title[0].Value))
-				}
-				program.Title = xmltvProgram.Title
+	seen := make(map[string]bool, len(programs))
+	var skippedInvalid int
+	for _, xmltvProgram := range programs {
+		// Drop programmes whose interval is provably invalid
+		// (stop <= start) and exact duplicates; unknown timestamp
+		// forms are passed through untouched.
+		if start, okStart := parseProgramTime(xmltvProgram.Start); okStart {
+			if stop, okStop := parseProgramTime(xmltvProgram.Stop); okStop && !stop.After(start) {
+				skippedInvalid++
+				continue
 			}
+		}
+		titleValue := ""
+		if len(xmltvProgram.Title) > 0 {
+			titleValue = xmltvProgram.Title[0].Value
+		}
+		dedupKey := xmltvProgram.Start + "\x00" + xmltvProgram.Stop + "\x00" + titleValue
+		if seen[dedupKey] {
+			continue
+		}
+		seen[dedupKey] = true
 
-			filters := []FilterStruct{}
-			for _, filter := range Settings.Filter {
-				filter_json, _ := json.Marshal(filter)
-				f := FilterStruct{}
-				json.Unmarshal(filter_json, &f)
-				filters = append(filters, f)
+		var program = &Program{}
+
+		program.Channel = xepgChannel.XChannelID
+		program.Start = xmltvProgram.Start
+		program.Stop = xmltvProgram.Stop
+
+		// Title: copied before any in-place edit so the cached parse
+		// shared by every channel is never mutated (M29).
+		if len(xmltvProgram.Title) > 0 {
+			titles := make([]*Title, len(xmltvProgram.Title))
+			for i, title := range xmltvProgram.Title {
+				copied := *title
+				titles[i] = &copied
 			}
-
-			// Category (Kategorie)
-			getCategory(program, xmltvProgram, xepgChannel, filters)
-
-			// Sub-Title
-			program.SubTitle = xmltvProgram.SubTitle
-
-			// Description
-			program.Desc = xmltvProgram.Desc
-
-			// Credits : (Credits)
-			program.Credits = xmltvProgram.Credits
-
-			// Rating (Bewertung)
-			program.Rating = xmltvProgram.Rating
-
-			// StarRating (Bewertung / Kritiken)
-			program.StarRating = xmltvProgram.StarRating
-
-			// Country (Länder)
-			program.Country = xmltvProgram.Country
-
-			// Program icon (Poster / Cover)
-			getPoster(program, xmltvProgram, xepgChannel, Settings.ForceHttps)
-
-			// Language (Sprache)
-			program.Language = xmltvProgram.Language
-
-			// Episodes numbers (Episodennummern)
-			getEpisodeNum(program, xmltvProgram, xepgChannel)
-
-			// Video (Videoparameter)
-			getVideo(program, xmltvProgram, xepgChannel)
-
-			// Date (Datum)
-			program.Date = xmltvProgram.Date
-
-			// Previously shown (Wiederholung)
-			program.PreviouslyShown = xmltvProgram.PreviouslyShown
-
-			// New (Neu)
-			program.New = xmltvProgram.New
-
-			// Live
-			program.Live = xmltvProgram.Live
-
-			// Premiere
-			program.Premiere = xmltvProgram.Premiere
-
-			xepgXML.Program = append(xepgXML.Program, program)
-
+			if !Settings.EnableNonAscii {
+				titles[0].Value = strings.TrimSpace(strings.Map(func(r rune) rune {
+					if r > unicode.MaxASCII {
+						return -1
+					}
+					return r
+				}, titles[0].Value))
+			}
+			program.Title = titles
 		}
 
+		getCategory(program, xmltvProgram, xepgChannel)
+
+		program.SubTitle = xmltvProgram.SubTitle
+		program.Desc = xmltvProgram.Desc
+		program.Credits = xmltvProgram.Credits
+		program.Rating = xmltvProgram.Rating
+		program.StarRating = xmltvProgram.StarRating
+		program.Country = xmltvProgram.Country
+
+		getPoster(program, xmltvProgram, xepgChannel, Settings.ForceHttps)
+
+		program.Language = xmltvProgram.Language
+
+		getEpisodeNum(program, xmltvProgram, xepgChannel)
+
+		getVideo(program, xmltvProgram, xepgChannel)
+
+		program.Date = xmltvProgram.Date
+		program.Length = xmltvProgram.Length
+		program.Audio = xmltvProgram.Audio
+		program.Subtitles = xmltvProgram.Subtitles
+		program.PreviouslyShown = xmltvProgram.PreviouslyShown
+		program.New = xmltvProgram.New
+		program.Live = xmltvProgram.Live
+		program.Premiere = xmltvProgram.Premiere
+
+		xepgXML.Program = append(xepgXML.Program, program)
+	}
+
+	if skippedInvalid > 0 {
+		showDebug(fmt.Sprintf("XEPG:Skipped %d programmes with stop <= start on channel %s", skippedInvalid, xepgChannel.XChannelID), 2)
 	}
 
 	return
+}
+
+var liveEventTimePattern = regexp.MustCompile(`(?i)(?:(\d{1,2})[./](\d{1,2})[-\s]+)?(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?(?:\s*(EDT|EST|CDT|CST|MDT|MST|PDT|PST|ET|CT|MT|PT))?`)
+
+var liveEventTimezones = map[string]string{
+	"ET": "America/New_York", "EST": "America/New_York", "EDT": "America/New_York",
+	"CT": "America/Chicago", "CST": "America/Chicago", "CDT": "America/Chicago",
+	"MT": "America/Denver", "MST": "America/Denver", "MDT": "America/Denver",
+	"PT": "America/Los_Angeles", "PST": "America/Los_Angeles", "PDT": "America/Los_Angeles",
+}
+
+// liveEventStart extracts an event start time from a channel name such as
+// "ESPN 2: Game 7PM ET" or "12/31-11:59 PM". A bare number is never a
+// time: minutes or an AM/PM marker are required, so the "2" in "ESPN 2"
+// is skipped in favour of the real time later in the name. Daylight
+// abbreviations (EDT, CDT, ...) resolve to the same zone as their
+// standard counterparts; the offset follows the event date. The result
+// is expressed in now's location.
+func liveEventStart(name string, now time.Time) (time.Time, bool) {
+	for _, matches := range liveEventTimePattern.FindAllStringSubmatch(name, -1) {
+		monthStr, dayStr, hourStr, minuteStr, meridiem, zone := matches[1], matches[2], matches[3], matches[4], strings.ToUpper(matches[5]), strings.ToUpper(matches[6])
+		if minuteStr == "" && meridiem == "" {
+			continue // bare number (channel number, year fragment, ...)
+		}
+		hour, err := strconv.Atoi(hourStr)
+		if err != nil {
+			continue
+		}
+		minute := 0
+		if minuteStr != "" {
+			if minute, err = strconv.Atoi(minuteStr); err != nil || minute > 59 {
+				continue
+			}
+		}
+		switch meridiem {
+		case "AM":
+			if hour < 1 || hour > 12 {
+				continue
+			}
+			if hour == 12 {
+				hour = 0
+			}
+		case "PM":
+			if hour < 1 || hour > 12 {
+				continue
+			}
+			if hour != 12 {
+				hour += 12
+			}
+		default:
+			if hour > 23 {
+				continue
+			}
+		}
+
+		location := now.Location()
+		if zoneName, ok := liveEventTimezones[zone]; ok {
+			if loaded, loadErr := time.LoadLocation(zoneName); loadErr == nil {
+				location = loaded
+			}
+		}
+
+		year, month, day := now.Date()
+		if monthStr != "" {
+			parsedMonth, monthErr := strconv.Atoi(monthStr)
+			parsedDay, dayErr := strconv.Atoi(dayStr)
+			if monthErr != nil || dayErr != nil || parsedMonth < 1 || parsedMonth > 12 || parsedDay < 1 || parsedDay > 31 {
+				continue
+			}
+			month, day = time.Month(parsedMonth), parsedDay
+		}
+
+		start := time.Date(year, month, day, hour, minute, 0, 0, location)
+		if monthStr != "" {
+			if start.Month() != month || start.Day() != day {
+				continue // e.g. February 30 normalized into March
+			}
+			// An event dated early January seen in late December
+			// belongs to next year, not to a past January.
+			if start.Before(now.Add(-24 * time.Hour)) {
+				start = time.Date(year+1, month, day, hour, minute, 0, 0, location)
+			}
+		}
+		return start.In(now.Location()), true
+	}
+	return time.Time{}, false
 }
 
 func createLiveProgram(xepgChannel XEPGChannelStruct, channelId string) []*Program {
 	var programs []*Program
 
 	var currentTime = time.Now()
-	localLocation := currentTime.Location() // Central Time (CT)
-
-	startTime := time.Date(currentTime.Year(), currentTime.Month(), currentTime.Day(), 0, 0, 0, currentTime.Nanosecond(), localLocation)
-	stopTime := time.Date(currentTime.Year(), currentTime.Month(), currentTime.Day(), 23, 59, 59, currentTime.Nanosecond(), localLocation)
+	localLocation := currentTime.Location()
 
 	name := ""
 	if xepgChannel.XName != "" {
@@ -1234,273 +1907,165 @@ func createLiveProgram(xepgChannel XEPGChannelStruct, channelId string) []*Progr
 		name = xepgChannel.TvgName
 	}
 
-	// Search for Datetime or Time
-	// Datetime examples: '12/31-11:59 PM', '1.1 6:30 AM', '09/15-10:00PM', '7/4 12:00 PM', '3.21 3:45 AM', '6/30-8:00 AM', '4/15 3AM'
-	// Time examples: '11:59 PM', '6:30 AM', '11:59PM', '1PM'
-	re := regexp.MustCompile(`((\d{1,2}[./]\d{1,2})[-\s])*(\d{1,2}(:\d{2})*\s*(AM|PM)?(?:\s*(ET|CT|MT|PT|EST|CST|MST|PST))?)`)
-	matches := re.FindStringSubmatch(name)
-	layout := "2006.1.2 3:04 PM"
-	if len(matches) > 0 {
-		timePart := matches[len(matches)-2]
-		if timePart == "" {
-			timePart = matches[len(matches)-1]
-		}
+	startTime, found := liveEventStart(name, currentTime)
+	if !found {
+		startTime = time.Date(currentTime.Year(), currentTime.Month(), currentTime.Day(), 0, 0, 0, 0, localLocation)
+	}
+	// The event runs to the end of its own day, so an event starting
+	// tomorrow no longer gets a stop time today (invalid interval).
+	stopTime := time.Date(startTime.Year(), startTime.Month(), startTime.Day(), 23, 59, 59, 0, localLocation)
 
-		timeString := strings.TrimSpace(timePart)
-		timeString = strings.ReplaceAll(timeString, "  ", " ")
-
-		// Handle timezone if present
-		var location *time.Location
-		if strings.Contains(timeString, "ET") || strings.Contains(timeString, "EST") {
-			location, _ = time.LoadLocation("America/New_York")
-		} else if strings.Contains(timeString, "CT") || strings.Contains(timeString, "CST") {
-			location, _ = time.LoadLocation("America/Chicago")
-		} else if strings.Contains(timeString, "MT") || strings.Contains(timeString, "MST") {
-			location, _ = time.LoadLocation("America/Denver")
-		} else if strings.Contains(timeString, "PT") || strings.Contains(timeString, "PST") {
-			location, _ = time.LoadLocation("America/Los_Angeles")
-		} else {
-			location = currentTime.Location()
-		}
-
-		// Remove timezone from timeString
-		timeString = strings.ReplaceAll(timeString, "ET", "")
-		timeString = strings.ReplaceAll(timeString, "CT", "")
-		timeString = strings.ReplaceAll(timeString, "MT", "")
-		timeString = strings.ReplaceAll(timeString, "PT", "")
-		timeString = strings.ReplaceAll(timeString, "EST", "")
-		timeString = strings.ReplaceAll(timeString, "CST", "")
-		timeString = strings.ReplaceAll(timeString, "MST", "")
-		timeString = strings.ReplaceAll(timeString, "PST", "")
-		timeString = strings.TrimSpace(timeString)
-
-		// Handle different date formats
-		var datePart string
-		if len(matches) > 3 && matches[2] != "" {
-			datePart = matches[2]
-			// Convert slashes to dots for consistency
-			datePart = strings.ReplaceAll(datePart, "/", ".")
-		}
-
-		// Build the full time string
-		var fullTimeString string
-		if datePart != "" {
-			// If we have a date part, use it
-			parts := strings.Split(datePart, ".")
-			if len(parts) == 2 {
-				month := parts[0]
-				day := parts[1]
-				fullTimeString = fmt.Sprintf("%d.%s.%s %s", currentTime.Year(), month, day, timeString)
-			}
-		} else {
-			// If no date part, use current date
-			fullTimeString = fmt.Sprintf("%d.%d.%d %s", currentTime.Year(), currentTime.Month(), currentTime.Day(), timeString)
-		}
-
-		// Determine layout based on time format
-		if strings.Contains(timeString, ":") {
-			if strings.Contains(timeString, "AM") || strings.Contains(timeString, "PM") {
-				layout = "2006.1.2 3:04 PM"
-			} else {
-				layout = "2006.1.2 15:04"
-			}
-		} else {
-			if strings.Contains(timeString, "AM") || strings.Contains(timeString, "PM") {
-				layout = "2006.1.2 3PM"
-			} else {
-				layout = "2006.1.2 15"
-			}
-		}
-
-		startTimeParsed, err := time.ParseInLocation(layout, fullTimeString, location)
-		if err != nil {
-			startTime = time.Date(currentTime.Year(), currentTime.Month(), currentTime.Day(), 6, 0, 0, 0, location)
-		} else {
-			localTime := startTimeParsed.In(localLocation)
-			startTime = localTime
-		}
+	// "CHANNEL OFFLINE" covers everything before the event, from the
+	// start of today (or of the event day for a past event).
+	offlineFrom := time.Date(startTime.Year(), startTime.Month(), startTime.Day(), 0, 0, 0, 0, localLocation)
+	if startTime.After(currentTime) {
+		offlineFrom = time.Date(currentTime.Year(), currentTime.Month(), currentTime.Day(), 0, 0, 0, 0, localLocation)
 	}
 
-	// Add "CHANNEL OFFLINE" program for the time before the event
-	beginningOfDay := time.Date(startTime.Year(), startTime.Month(), startTime.Day(), 0, 0, 0, 0, localLocation)
-
-	// Handle non-ASCII characters in offline text
 	var offlineText = "CHANNEL OFFLINE"
 	if !Settings.EnableNonAscii {
-		offlineText = strings.TrimSpace(strings.Map(func(r rune) rune {
-			if r > unicode.MaxASCII {
-				return -1
-			}
-			return r
-		}, offlineText))
+		offlineText = stripNonASCII(offlineText)
 	}
 
-	programBefore := &Program{
-		Channel: channelId,
-		Start:   beginningOfDay.Format("20060102150405 -0700"),
-		Stop:    startTime.Format("20060102150405 -0700"),
-		Title:   []*Title{{Lang: "en", Value: offlineText}},
-		Desc:    []*Desc{{Lang: "en", Value: offlineText}},
+	if startTime.After(offlineFrom) {
+		programs = append(programs, &Program{
+			Channel: channelId,
+			Start:   offlineFrom.Format("20060102150405 -0700"),
+			Stop:    startTime.Format("20060102150405 -0700"),
+			Title:   []*Title{{Lang: "en", Value: offlineText}},
+			Desc:    []*Desc{{Lang: "en", Value: offlineText}},
+		})
 	}
-	programs = append(programs, programBefore)
 
-	// Add the main program
-	mainProgram := &Program{
+	// The main programme always carries a title: a programme without one
+	// is ignored by guide consumers. The replace-title setting only
+	// controls whether the PPV extra text is appended.
+	titleText := name
+	if Settings.XepgReplaceChannelTitle && xepgChannel.XMapping == "PPV" && xepgChannel.XPpvExtra != "" {
+		titleText = fmt.Sprintf("%s %s", name, xepgChannel.XPpvExtra)
+	}
+	if !Settings.EnableNonAscii {
+		titleText = stripNonASCII(titleText)
+	}
+	programs = append(programs, &Program{
 		Channel: channelId,
 		Start:   startTime.Format("20060102150405 -0700"),
 		Stop:    stopTime.Format("20060102150405 -0700"),
-	}
+		Title:   []*Title{{Lang: "en", Value: titleText}},
+		Desc:    []*Desc{{Lang: "en", Value: titleText}},
+	})
 
-	if Settings.XepgReplaceChannelTitle && xepgChannel.XMapping == "PPV" {
-		title := []*Title{}
-		title_parsed := fmt.Sprintf("%s %s", name, xepgChannel.XPpvExtra)
-
-		// Handle non-ASCII characters in title
-		if !Settings.EnableNonAscii {
-			title_parsed = strings.TrimSpace(strings.Map(func(r rune) rune {
-				if r > unicode.MaxASCII {
-					return -1
-				}
-				return r
-			}, title_parsed))
-		}
-
-		t := &Title{Lang: "en", Value: title_parsed}
-		title = append(title, t)
-		mainProgram.Title = title
-
-		desc := []*Desc{}
-		d := &Desc{Lang: "en", Value: title_parsed}
-		desc = append(desc, d)
-		mainProgram.Desc = desc
-	}
-	programs = append(programs, mainProgram)
-
-	// Add "CHANNEL OFFLINE" program for the time after the event
-	midnightNextDayStart := time.Date(stopTime.Year(), stopTime.Month(), stopTime.Day()+1, 0, 0, 0, currentTime.Nanosecond(), localLocation)
-	midnightNextDayStop := time.Date(stopTime.Year(), stopTime.Month(), stopTime.Day()+1, 23, 59, 59, currentTime.Nanosecond(), localLocation)
-	programAfter := &Program{
+	midnightNextDayStart := time.Date(stopTime.Year(), stopTime.Month(), stopTime.Day()+1, 0, 0, 0, 0, localLocation)
+	midnightNextDayStop := time.Date(stopTime.Year(), stopTime.Month(), stopTime.Day()+1, 23, 59, 59, 0, localLocation)
+	programs = append(programs, &Program{
 		Channel: channelId,
 		Start:   midnightNextDayStart.Format("20060102150405 -0700"),
 		Stop:    midnightNextDayStop.Format("20060102150405 -0700"),
 		Title:   []*Title{{Lang: "en", Value: offlineText}},
 		Desc:    []*Desc{{Lang: "en", Value: offlineText}},
-	}
-	programs = append(programs, programAfter)
+	})
 
 	return programs
+}
+
+func stripNonASCII(value string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r > unicode.MaxASCII {
+			return -1
+		}
+		return r
+	}, value))
+}
+
+// dummyLengthMinutes parses a dummy mapping such as "60_Minutes". A zero
+// or negative length (hand-edited database) used to loop forever
+// generating programmes until OOM; it now falls back to 30 minutes.
+func dummyLengthMinutes(mapping string) int {
+	parts := strings.Split(mapping, "_")
+	if len(parts) > 0 {
+		if length, err := strconv.Atoi(parts[0]); err == nil && length > 0 {
+			if length > 1440 {
+				return 1440
+			}
+			return length
+		}
+	}
+	return 30
+}
+
+// dummyProgramSlots returns the start/stop pairs for four days of dummy
+// programmes. Each slot is built as a wall-clock time in day's location,
+// so the UTC offset printed for a slot is the offset in force at that
+// slot instead of today's offset frozen across a DST change.
+func dummyProgramSlots(day time.Time, lengthMinutes int) [][2]time.Time {
+	if lengthMinutes <= 0 {
+		lengthMinutes = 30
+	}
+	location := day.Location()
+	var slots [][2]time.Time
+	for d := 0; d < 4; d++ {
+		date := time.Date(day.Year(), day.Month(), day.Day()+d, 0, 0, 0, 0, location)
+		for startMinute := 0; startMinute < 1440; startMinute += lengthMinutes {
+			start := time.Date(date.Year(), date.Month(), date.Day(), 0, startMinute, 0, 0, location)
+			stop := time.Date(date.Year(), date.Month(), date.Day(), 0, startMinute+lengthMinutes, 0, 0, location)
+			slots = append(slots, [2]time.Time{start, stop})
+		}
+	}
+	return slots
 }
 
 // Dummy Daten erstellen (createXMLTVFile)
 func createDummyProgram(xepgChannel XEPGChannelStruct) (dummyXMLTV XMLTV) {
 	if xepgChannel.XMapping == "PPV" {
-		var channelID = xepgChannel.XMapping
-		programs := createLiveProgram(xepgChannel, channelID)
-		dummyXMLTV.Program = programs
+		dummyXMLTV.Program = createLiveProgram(xepgChannel, xepgChannel.XMapping)
 		return
 	}
 
-	var imgc = Data.Cache.Images
-	var currentTime = time.Now()
-	var dateArray = strings.Fields(currentTime.String())
-	var offset = " " + dateArray[2]
-	var currentDay = currentTime.Format("20060102")
-	var startTime, _ = time.Parse("20060102150405", currentDay+"000000")
+	dummyLength := dummyLengthMinutes(xepgChannel.XMapping)
 
-	showInfo("Create Dummy Guide:" + "Time offset" + offset + " - " + xepgChannel.XName)
+	for _, slot := range dummyProgramSlots(time.Now(), dummyLength) {
+		epgStartTime, epgStopTime := slot[0], slot[1]
 
-	var dummyLength int = 30 // Default to 30 minutes if parsing fails
-	var err error
-	var dl = strings.Split(xepgChannel.XMapping, "_")
-	if dl[0] != "" {
-		// Check if the first part is a valid integer
-		if match, _ := regexp.MatchString(`^\d+$`, dl[0]); match {
-			dummyLength, err = strconv.Atoi(dl[0])
-			if err != nil {
-				ShowError(err, 000)
-				// Continue with default value instead of returning
-			}
+		var epg Program
+		epg.Channel = xepgChannel.XMapping
+		epg.Start = epgStartTime.Format("20060102150405 -0700")
+		epg.Stop = epgStopTime.Format("20060102150405 -0700")
+
+		var titleValue = xepgChannel.XName + " (" + epgStartTime.Weekday().String()[0:2] + ". " + epgStartTime.Format("15:04") + " - " + epgStopTime.Format("15:04") + ")"
+		if !Settings.EnableNonAscii {
+			titleValue = stripNonASCII(titleValue)
+		}
+		epg.Title = append(epg.Title, &Title{Value: titleValue, Lang: "en"})
+
+		var descValue string
+		if len(xepgChannel.XDescription) == 0 {
+			descValue = "Threadfin: (" + strconv.Itoa(dummyLength) + " Minutes) " + epgStartTime.Weekday().String() + " " + epgStartTime.Format("15:04") + " - " + epgStopTime.Format("15:04")
 		} else {
-			// For non-numeric formats that aren't "PPV" (which is handled above),
-			// use the default value
-			showInfo(fmt.Sprintf("Non-numeric format for XMapping: %s, using default duration of 30 minutes", xepgChannel.XMapping))
+			descValue = xepgChannel.XDescription
 		}
-	}
+		if !Settings.EnableNonAscii {
+			descValue = stripNonASCII(descValue)
+		}
+		epg.Desc = append(epg.Desc, &Desc{Value: descValue, Lang: "en"})
 
-	for d := 0; d < 4; d++ {
-
-		var epgStartTime = startTime.Add(time.Hour * time.Duration(d*24))
-
-		for t := dummyLength; t <= 1440; t = t + dummyLength {
-
-			var epgStopTime = epgStartTime.Add(time.Minute * time.Duration(dummyLength))
-
-			var epg Program
-			poster := Poster{}
-
-			epg.Channel = xepgChannel.XMapping
-			epg.Start = epgStartTime.Format("20060102150405") + offset
-			epg.Stop = epgStopTime.Format("20060102150405") + offset
-
-			// Create title with proper handling of non-ASCII characters
-			var titleValue = xepgChannel.XName + " (" + epgStartTime.Weekday().String()[0:2] + ". " + epgStartTime.Format("15:04") + " - " + epgStopTime.Format("15:04") + ")"
-			if !Settings.EnableNonAscii {
-				titleValue = strings.TrimSpace(strings.Map(func(r rune) rune {
-					if r > unicode.MaxASCII {
-						return -1
-					}
-					return r
-				}, titleValue))
-			}
-			epg.Title = append(epg.Title, &Title{Value: titleValue, Lang: "en"})
-
-			if len(xepgChannel.XDescription) == 0 {
-				var descValue = "Threadfin: (" + strconv.Itoa(dummyLength) + " Minutes) " + epgStartTime.Weekday().String() + " " + epgStartTime.Format("15:04") + " - " + epgStopTime.Format("15:04")
-				if !Settings.EnableNonAscii {
-					descValue = strings.TrimSpace(strings.Map(func(r rune) rune {
-						if r > unicode.MaxASCII {
-							return -1
-						}
-						return r
-					}, descValue))
-				}
-				epg.Desc = append(epg.Desc, &Desc{Value: descValue, Lang: "en"})
-			} else {
-				var descValue = xepgChannel.XDescription
-				if !Settings.EnableNonAscii {
-					descValue = strings.TrimSpace(strings.Map(func(r rune) rune {
-						if r > unicode.MaxASCII {
-							return -1
-						}
-						return r
-					}, descValue))
-				}
-				epg.Desc = append(epg.Desc, &Desc{Value: descValue, Lang: "en"})
-			}
-
-			if Settings.XepgReplaceMissingImages {
-				poster.Src = imgc.Image.GetURL(xepgChannel.TvgLogo, Settings.HttpThreadfinDomain, Settings.Port, Settings.ForceHttps, Settings.HttpsPort, Settings.HttpsThreadfinDomain)
-				epg.Poster = append(epg.Poster, poster)
-			}
-
-			if xepgChannel.XCategory != "Movie" {
-				epg.EpisodeNum = append(epg.EpisodeNum, &EpisodeNum{Value: epgStartTime.Format("2006-01-02 15:04:05"), System: "original-air-date"})
-			}
-
-			epg.New = &New{Value: ""}
-
-			dummyXMLTV.Program = append(dummyXMLTV.Program, &epg)
-			epgStartTime = epgStopTime
-
+		if Settings.XepgReplaceMissingImages {
+			epg.Poster = append(epg.Poster, Poster{Src: imageURL(xepgChannel.TvgLogo)})
 		}
 
+		if xepgChannel.XCategory != "Movie" {
+			epg.EpisodeNum = append(epg.EpisodeNum, &EpisodeNum{Value: epgStartTime.Format("2006-01-02 15:04:05"), System: "original-air-date"})
+		}
+
+		epg.New = &New{Value: ""}
+
+		dummyXMLTV.Program = append(dummyXMLTV.Program, &epg)
 	}
 
 	return
 }
 
 // Kategorien erweitern (createXMLTVFile)
-func getCategory(program *Program, xmltvProgram *Program, xepgChannel XEPGChannelStruct, filters []FilterStruct) {
+func getCategory(program *Program, xmltvProgram *Program, xepgChannel XEPGChannelStruct) {
 
 	for _, i := range xmltvProgram.Category {
 
@@ -1524,10 +2089,8 @@ func getCategory(program *Program, xmltvProgram *Program, xepgChannel XEPGChanne
 // Programm Poster Cover aus der XMLTV Datei laden
 func getPoster(program *Program, xmltvProgram *Program, xepgChannel XEPGChannelStruct, forceHttps bool) {
 
-	var imgc = Data.Cache.Images
-
 	for _, poster := range xmltvProgram.Poster {
-		poster.Src = imgc.Image.GetURL(poster.Src, Settings.HttpThreadfinDomain, Settings.Port, Settings.ForceHttps, Settings.HttpsPort, Settings.HttpsThreadfinDomain)
+		poster.Src = imageURL(poster.Src)
 		program.Poster = append(program.Poster, poster)
 	}
 
@@ -1535,7 +2098,7 @@ func getPoster(program *Program, xmltvProgram *Program, xepgChannel XEPGChannelS
 
 		if len(xmltvProgram.Poster) == 0 {
 			var poster Poster
-			poster.Src = imgc.Image.GetURL(xepgChannel.TvgLogo, Settings.HttpThreadfinDomain, Settings.Port, Settings.ForceHttps, Settings.HttpsPort, Settings.HttpsThreadfinDomain)
+			poster.Src = imageURL(xepgChannel.TvgLogo)
 			program.Poster = append(program.Poster, poster)
 		}
 
@@ -1597,50 +2160,56 @@ func getVideo(program *Program, xmltvProgram *Program, xepgChannel XEPGChannelSt
 // Lokale Provider XMLTV Datei laden
 func getLocalXMLTV(file string, xmltv *XMLTV) (err error) {
 
-	if _, ok := Data.Cache.XMLTV[file]; !ok {
-
-		// Cache initialisieren
-		if len(Data.Cache.XMLTV) == 0 {
-			Data.Cache.XMLTV = make(map[string]XMLTV)
-		}
-
-		// Check file size to determine parsing strategy
-		fileInfo, err := os.Stat(file)
-		if err != nil {
-			err = errors.New("Local copy of the file no longer exists")
-			return err
-		}
-
-		// For large files (>50MB), use streaming parser
-		if fileInfo.Size() > 50*1024*1024 {
-			showInfo("XEPG:" + "Using streaming parser for large XMLTV file: " + file)
-			err = parseXMLTVStream(file, xmltv)
-		} else {
-			// Use original method for smaller files
-			content, err := readByteFromFile(file)
-			if err != nil {
-				err = errors.New("Local copy of the file no longer exists")
-				return err
-			}
-
-			// XML Datei parsen
-			err = xml.Unmarshal(content, &xmltv)
-		}
-
-		if err != nil {
-			return err
-		}
-
-		Data.Cache.XMLTV[file] = *xmltv
-
-	} else {
-		*xmltv = Data.Cache.XMLTV[file]
+	fileInfo, err := os.Stat(file)
+	if err != nil {
+		return errors.New("Local copy of the file no longer exists")
 	}
 
-	return
+	// Serve the cached parse only while the file on disk is unchanged:
+	// keying the cache by path alone re-served a stale parse after the
+	// provider file was replaced inside the same cycle (M29).
+	if cached, ok := Data.Cache.XMLTV[file]; ok &&
+		cached.cacheSize == fileInfo.Size() && cached.cacheModTime.Equal(fileInfo.ModTime()) {
+		*xmltv = cached
+		return nil
+	}
+
+	if len(Data.Cache.XMLTV) == 0 {
+		Data.Cache.XMLTV = make(map[string]XMLTV)
+	}
+
+	var parsed XMLTV
+	// For large files (>50MB), use streaming parser
+	if fileInfo.Size() > 50*1024*1024 {
+		showInfo("XEPG:" + "Using streaming parser for large XMLTV file: " + file)
+		err = parseXMLTVStream(file, &parsed)
+	} else {
+		var content []byte
+		content, err = readByteFromFile(file)
+		if err != nil {
+			return errors.New("Local copy of the file no longer exists")
+		}
+		parsed, err = parseXMLTVBytes(content)
+	}
+	if err != nil {
+		return err
+	}
+
+	buildProgramIndex(&parsed)
+	parsed.cacheModTime = fileInfo.ModTime()
+	parsed.cacheSize = fileInfo.Size()
+	Data.Cache.XMLTV[file] = parsed
+	*xmltv = parsed
+
+	return nil
 }
 
-// parseXMLTVStream : Streaming XML parser for large XMLTV files
+// parseXMLTVStream : Streaming XML parser for large XMLTV files. It
+// decodes channel/programme elements one at a time (bounded decoder
+// memory), honouring the declared charset; a malformed element is
+// skipped instead of rejecting the whole guide. Programmes are still
+// accumulated for the cache/index, so total memory remains proportional
+// to the guide size.
 func parseXMLTVStream(file string, xmltv *XMLTV) error {
 	xmlFile, err := os.Open(file)
 	if err != nil {
@@ -1649,93 +2218,60 @@ func parseXMLTVStream(file string, xmltv *XMLTV) error {
 	defer xmlFile.Close()
 
 	decoder := xml.NewDecoder(xmlFile)
+	decoder.CharsetReader = charsetReader
 
 	xmltv.Channel = make([]*Channel, 0)
 	xmltv.Program = make([]*Program, 0)
 
-	var currentElement string
 	var channelCount, programCount int
 
 	for {
 		token, err := decoder.Token()
 		if err != nil {
-			if err.Error() == "EOF" {
+			if errors.Is(err, io.EOF) {
 				break
 			}
 			return err
 		}
 
-		switch se := token.(type) {
-		case xml.StartElement:
-			currentElement = se.Name.Local
+		se, ok := token.(xml.StartElement)
+		if !ok {
+			continue
+		}
 
-			switch currentElement {
-			case "tv":
-				for _, attr := range se.Attr {
-					switch attr.Name.Local {
-					case "generator-info-name":
-						xmltv.Generator = attr.Value
-					case "source-info-name":
-						xmltv.Source = attr.Value
-					}
-				}
-
-			case "channel":
-				var channel Channel
-				if err := decoder.DecodeElement(&channel, &se); err != nil {
-					showDebug("XMLTV Stream:Error parsing channel: "+err.Error(), 2)
-					continue
-				}
-				xmltv.Channel = append(xmltv.Channel, &channel)
-				channelCount++
-
-				if channelCount%1000 == 0 {
-					showInfo(fmt.Sprintf("XMLTV Stream:Parsed %d channels", channelCount))
-				}
-
-			case "programme":
-				var program Program
-				if err := decoder.DecodeElement(&program, &se); err != nil {
-					showDebug("XMLTV Stream:Error parsing program: "+err.Error(), 3)
-					continue
-				}
-				xmltv.Program = append(xmltv.Program, &program)
-				programCount++
-
-				if programCount%10000 == 0 {
-					showInfo(fmt.Sprintf("XMLTV Stream:Parsed %d programs", programCount))
+		switch se.Name.Local {
+		case "tv":
+			for _, attr := range se.Attr {
+				switch attr.Name.Local {
+				case "generator-info-name":
+					xmltv.Generator = attr.Value
+				case "source-info-name":
+					xmltv.Source = attr.Value
 				}
 			}
+
+		case "channel":
+			var channel Channel
+			if err := decoder.DecodeElement(&channel, &se); err != nil {
+				showDebug("XMLTV Stream:Error parsing channel: "+err.Error(), 2)
+				continue
+			}
+			xmltv.Channel = append(xmltv.Channel, &channel)
+			channelCount++
+
+		case "programme":
+			var program Program
+			if err := decoder.DecodeElement(&program, &se); err != nil {
+				showDebug("XMLTV Stream:Error parsing program: "+err.Error(), 3)
+				continue
+			}
+			xmltv.Program = append(xmltv.Program, &program)
+			programCount++
 		}
 	}
 
 	showInfo(fmt.Sprintf("XMLTV Stream:Completed - %d channels, %d programs", channelCount, programCount))
 	return nil
-}
-
-func isInInactiveList(channelURL string) bool {
-	for _, channel := range Data.Streams.Inactive {
-		// Type assert channel to map[string]interface{}
-		chMap, ok := channel.(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		urlValue, exists := chMap["url"]
-		if !exists {
-			continue
-		}
-
-		urlStr, ok := urlValue.(string)
-		if !ok {
-			continue
-		}
-
-		if urlStr == channelURL {
-			return true
-		}
-	}
-	return false
 }
 
 // M3U Datei erstellen
@@ -1773,14 +2309,19 @@ func cleanupXEPG() {
 		return
 	}
 
-	var sourceIDs []string
-
+	sourceIDs := make(map[string]bool, len(Settings.Files.M3U)+len(Settings.Files.HDHR))
 	for source := range Settings.Files.M3U {
-		sourceIDs = append(sourceIDs, source)
+		sourceIDs[source] = true
+	}
+	for source := range Settings.Files.HDHR {
+		sourceIDs[source] = true
 	}
 
-	for source := range Settings.Files.HDHR {
-		sourceIDs = append(sourceIDs, source)
+	// Set lookup instead of a linear scan of every active stream hash
+	// for every stored channel (quadratic on large databases, M29).
+	activeHashes := make(map[string]bool, len(Data.Cache.Streams.Active))
+	for _, hash := range Data.Cache.Streams.Active {
+		activeHashes[hash] = true
 	}
 
 	showInfo("XEPG:" + fmt.Sprintf("Cleanup database"))
@@ -1796,28 +2337,15 @@ func cleanupXEPG() {
 				xepgChannel.TvgName = xepgChannel.Name
 			}
 
-			// Create consistent channel hash using URL as primary identifier
-			// Use TvgID when available, since names can change but IDs should remain stable
-			var hashInput string
-			if xepgChannel.TvgID != "" {
-				// Use TvgID when available for stable identification
-				hashInput = xepgChannel.URL + xepgChannel.TvgID + xepgChannel.FileM3UID
-			} else {
-				// Fall back to URL + FileM3UID only when TvgID is blank
-				hashInput = xepgChannel.URL + xepgChannel.FileM3UID
-			}
-			hash := md5.Sum([]byte(hashInput))
-			m3uChannelHash := hex.EncodeToString(hash[:])
+			m3uChannelHash := channelIdentityHash(xepgChannel.URL, xepgChannel.TvgID, xepgChannel.FileM3UID)
 
-			if indexOfString(m3uChannelHash, Data.Cache.Streams.Active) == -1 {
+			if !activeHashes[m3uChannelHash] {
 				delete(Data.XEPG.Channels, id)
-			} else {
-				if xepgChannel.XActive && !xepgChannel.XHideChannel {
-					Data.XEPG.XEPGCount++
-				}
+			} else if xepgChannel.XActive && !xepgChannel.XHideChannel {
+				Data.XEPG.XEPGCount++
 			}
 
-			if indexOfString(xepgChannel.FileM3UID, sourceIDs) == -1 {
+			if !sourceIDs[xepgChannel.FileM3UID] {
 				delete(Data.XEPG.Channels, id)
 			}
 
@@ -1860,18 +2388,7 @@ func removeDuplicateChannels() {
 			xepgChannel.TvgName = xepgChannel.Name
 		}
 
-		// Create consistent channel hash using URL as primary identifier
-		// Use TvgID when available, since names can change but IDs should remain stable
-		var hashInput string
-		if xepgChannel.TvgID != "" {
-			// Use TvgID when available for stable identification
-			hashInput = xepgChannel.URL + xepgChannel.TvgID + xepgChannel.FileM3UID
-		} else {
-			// Fall back to URL + FileM3UID only when TvgID is blank
-			hashInput = xepgChannel.URL + xepgChannel.FileM3UID
-		}
-		hash := md5.Sum([]byte(hashInput))
-		channelHash := hex.EncodeToString(hash[:])
+		channelHash := channelIdentityHash(xepgChannel.URL, xepgChannel.TvgID, xepgChannel.FileM3UID)
 
 		// Check for hash-based duplicates (exact same content)
 		if existingChannelID, exists := hashToChannelID[channelHash]; exists {
@@ -1903,63 +2420,6 @@ func removeDuplicateChannels() {
 	} else {
 		showInfo("XEPG:No duplicate channels found")
 	}
-}
-
-// Helper function to clean channel names for duplicate detection
-func cleanChannelNameForDuplicateDetection(name string) string {
-	// Remove backup indicators like (1), (2), etc.
-	re := regexp.MustCompile(`\s*\([0-9]+\)\s*$`)
-	cleaned := re.ReplaceAllString(name, "")
-
-	// Remove extra whitespace
-	cleaned = strings.TrimSpace(cleaned)
-
-	return cleaned
-}
-
-// Helper function to determine if a channel should be removed as name duplicate
-func shouldRemoveAsNameDuplicate(currentID, existingID string) bool {
-	currentChannel := getChannelByID(currentID)
-	existingChannel := getChannelByID(existingID)
-
-	if currentChannel == nil || existingChannel == nil {
-		return false
-	}
-
-	// Don't remove if they're in different groups
-	if currentChannel.XGroupTitle != existingChannel.XGroupTitle {
-		return false
-	}
-
-	// Prefer active channels
-	if currentChannel.XActive && !existingChannel.XActive {
-		return false // Keep current, remove existing (handled elsewhere)
-	}
-	if !currentChannel.XActive && existingChannel.XActive {
-		return true // Remove current, keep existing
-	}
-
-	// Prefer channels with XMLTV mapping
-	currentHasMapping := currentChannel.XmltvFile != "" && currentChannel.XmltvFile != "-"
-	existingHasMapping := existingChannel.XmltvFile != "" && existingChannel.XmltvFile != "-"
-
-	if currentHasMapping && !existingHasMapping {
-		return false // Keep current
-	}
-	if !currentHasMapping && existingHasMapping {
-		return true // Remove current
-	}
-
-	// If everything else is equal, keep the one with lower channel number
-	currentChno, err1 := strconv.ParseFloat(currentChannel.TvgChno, 64)
-	existingChno, err2 := strconv.ParseFloat(existingChannel.TvgChno, 64)
-
-	if err1 == nil && err2 == nil {
-		return currentChno > existingChno // Remove current if it has higher channel number
-	}
-
-	// Default: remove current (keep existing)
-	return true
 }
 
 // Helper function to get channel by ID
@@ -2028,8 +2488,6 @@ func getStreamByChannelID(channelID string) (playlistID, streamURL string, err e
 
 		var xepgChannel XEPGChannelStruct
 		err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
-
-		fmt.Println(xepgChannel.XChannelID)
 
 		if err == nil {
 

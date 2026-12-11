@@ -2,6 +2,7 @@ package src
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	m3u "threadfin/src/internal/m3u-parser"
 )
@@ -38,23 +40,28 @@ func parsePlaylist(filename, fileType string) (channels []interface{}, err error
 	return
 }
 
+// Filter condition patterns: !{...} excludes, {...} must also match. The
+// condition text may contain dots (e.g. a domain or "5.1"); the former
+// [^.]+ class silently failed to recognise such conditions at all.
+var (
+	filterExcludeRegex = regexp.MustCompile(`!\{([^}]+)\}`)
+	filterIncludeRegex = regexp.MustCompile(`\{([^}]+)\}`)
+)
+
 // Streams filtern
 func filterThisStream(s interface{}) (status bool, liveEvent bool) {
 
 	status = false
-	var stream = s.(map[string]string)
-	var regexpYES = `[{]+[^.]+[}]`
-	var regexpNO = `!+[{]+[^.]+[}]`
-
-	liveEvent = false
+	stream, ok := s.(map[string]string)
+	if !ok {
+		return false, false
+	}
 
 	for _, filter := range Data.Filter {
 
 		if filter.Rule == "" {
 			continue
 		}
-
-		liveEvent = filter.LiveEvent
 
 		var group, name, search string
 		var exclude, include string
@@ -71,24 +78,18 @@ func filterThisStream(s interface{}) (status bool, liveEvent bool) {
 		}
 
 		// Unerwünschte Streams !{DEU}
-		r := regexp.MustCompile(regexpNO)
-		val := r.FindStringSubmatch(filter.Rule)
+		if val := filterExcludeRegex.FindStringSubmatch(filter.Rule); len(val) == 2 {
 
-		if len(val) == 1 {
-
-			exclude = val[0][2 : len(val[0])-1]
+			exclude = val[1]
 			filter.Rule = strings.Replace(filter.Rule, " "+val[0], "", -1)
 			filter.Rule = strings.Replace(filter.Rule, val[0], "", -1)
 
 		}
 
 		// Muss zusätzlich erfüllt sein {DEU}
-		r = regexp.MustCompile(regexpYES)
-		val = r.FindStringSubmatch(filter.Rule)
+		if val := filterIncludeRegex.FindStringSubmatch(filter.Rule); len(val) == 2 {
 
-		if len(val) == 1 {
-
-			include = val[0][1 : len(val[0])-1]
+			include = val[1]
 			filter.Rule = strings.Replace(filter.Rule, " "+val[0], "", -1)
 			filter.Rule = strings.Replace(filter.Rule, val[0], "", -1)
 
@@ -128,24 +129,26 @@ func filterThisStream(s interface{}) (status bool, liveEvent bool) {
 			if len(exclude) > 0 {
 				var status = checkConditions(search, exclude, "exclude")
 				if status == false {
-					return false, liveEvent
+					return false, false
 				}
 			}
 
 			if len(include) > 0 {
 				var status = checkConditions(search, include, "include")
 				if status == false {
-					return false, liveEvent
+					return false, false
 				}
 			}
 
-			return true, liveEvent
+			// liveEvent comes from the filter that actually matched,
+			// never from the last filter examined.
+			return true, filter.LiveEvent
 
 		}
 
 	}
 
-	return false, liveEvent
+	return false, false
 }
 
 // Bedingungen für den Filter
@@ -167,6 +170,12 @@ func checkConditions(streamValues, conditions, coType string) (status bool) {
 	var keys = strings.Split(conditions, ",")
 
 	for _, key := range keys {
+
+		// An empty key (trailing comma) is contained in every string
+		// and must not make the condition trivially true.
+		if key == "" {
+			continue
+		}
 
 		if strings.Contains(streamValues, key) {
 
@@ -260,38 +269,43 @@ func buildM3U(groups []string) (m3u string, err error) {
 	}
 	header := fmt.Sprintf(`#EXTM3U url-tvg="%s" x-tvg-url="%s"`+"\n", xmltvURL, xmltvURL)
 
-	// If generating the full file, stream to disk to avoid huge in-memory strings
+	// If generating the full file, stream to a temporary file in the same
+	// folder and rename it over threadfin.m3u at the end, so a fetch
+	// during regeneration (or a failed build) never sees a truncated
+	// playlist. The unique temp name also keeps concurrent builds from
+	// tearing each other's file; the last rename wins.
 	var writer *bufio.Writer
 	var file *os.File
+	var filename string
 	if len(groups) == 0 {
-		filename := System.Folder.Data + "threadfin.m3u"
-		file, err = os.Create(filename)
+		filename = System.Folder.Data + "threadfin.m3u"
+		file, err = os.CreateTemp(System.Folder.Data, "threadfin.m3u.tmp-*")
 		if err != nil {
 			return "", err
 		}
-		defer file.Close()
+		defer os.Remove(file.Name())              // no-op after a successful rename
 		writer = bufio.NewWriterSize(file, 1<<20) // 1MB buffer
 		if _, err = writer.WriteString(header); err != nil {
+			file.Close()
 			return "", err
 		}
 	} else {
 		m3u = header
 	}
 
-	// Sort entries by tvg-chno numerically
-	sort.Slice(entries, func(i, j int) bool {
-		chI := entries[i].ch.TvgChno
-		chJ := entries[j].ch.TvgChno
+	// Sort entries by tvg-chno numerically, with deterministic tie-breaks:
+	// entries come from map iteration, so equal channel numbers must not
+	// shuffle between builds.
+	sort.SliceStable(entries, func(i, j int) bool {
+		a, b := entries[i].ch, entries[j].ch
 
 		// Try to parse as numbers for proper numeric sorting
-		numI, errI := strconv.ParseFloat(chI, 64)
-		numJ, errJ := strconv.ParseFloat(chJ, 64)
+		numI, errI := strconv.ParseFloat(a.TvgChno, 64)
+		numJ, errJ := strconv.ParseFloat(b.TvgChno, 64)
 
-		// If both are numbers, sort numerically
-		if errI == nil && errJ == nil {
+		if errI == nil && errJ == nil && numI != numJ {
 			return numI < numJ
 		}
-
 		// If one is a number and other isn't, number comes first
 		if errI == nil && errJ != nil {
 			return true
@@ -299,14 +313,22 @@ func buildM3U(groups []string) (m3u string, err error) {
 		if errI != nil && errJ == nil {
 			return false
 		}
-
-		// If both are strings, sort alphabetically
-		return chI < chJ
+		if a.TvgChno != b.TvgChno {
+			return a.TvgChno < b.TvgChno
+		}
+		if a.XName != b.XName {
+			return a.XName < b.XName
+		}
+		if a.XChannelID != b.XChannelID {
+			return a.XChannelID < b.XChannelID
+		}
+		return a.XEPG < b.XEPG
 	})
 
 	// Avoid duplicate exact stream URLs within the same group and cap per-group by expected minus deactivated
 	seenURLInGroup := make(map[string]struct{})
 	emittedGroupCount := make(map[string]int)
+	var droppedByCap, droppedByDedup, droppedByError int
 	for _, e := range entries {
 		var channel = e.ch
 
@@ -325,26 +347,15 @@ func buildM3U(groups []string) (m3u string, err error) {
 				allowed = 0
 			}
 			if emittedGroupCount[group] >= allowed {
+				droppedByCap++
 				continue
 			}
 		}
 
-        // Disabling so not to rewrite stream to https domain when disable stream from https set
-		if Settings.ForceHttps && Settings.HttpsThreadfinDomain != "" && Settings.ExcludeStreamHttps == false {
-			u, err := url.Parse(channel.URL)
-			if err == nil {
-				u.Scheme = "https"
-				host_split := strings.Split(u.Host, ":")
-				if len(host_split) > 0 {
-					u.Host = host_split[0]
-				}
-				if u.RawQuery != "" {
-					channel.URL = fmt.Sprintf("https://%s:%d%s?%s", u.Host, Settings.HttpsPort, u.Path, u.RawQuery)
-				} else {
-					channel.URL = fmt.Sprintf("https://%s:%d%s", u.Host, Settings.HttpsPort, u.Path)
-				}
-			}
-	    }
+		// Note: ForceHttps applies to the Threadfin stream URL inside
+		// createStreamingURL. The provider URL (channel.URL) must never
+		// be rewritten to https://<provider host>:<https port> — that
+		// broke the upstream connection and poisoned StreamInfo.URL.
 
 		logo := ""
 		if channel.TvgLogo != "" {
@@ -352,44 +363,89 @@ func buildM3U(groups []string) (m3u string, err error) {
 		}
 		var parameter = fmt.Sprintf(`#EXTINF:0 channelID="%s" tvg-chno="%s" tvg-name="%s" tvg-id="%s" tvg-logo="%s" group-title="%s",%s`+"\n", channel.XEPG, channel.XChannelID, channel.XName, channel.XChannelID, logo, group, channel.XName)
 		var stream, err = createStreamingURL("M3U", channel.FileM3UID, channel.XChannelID, channel.XName, channel.URL, channel.BackupChannel1, channel.BackupChannel2, channel.BackupChannel3)
-		if err == nil {
-			key := group + "|" + stream
-			if _, ok := seenURLInGroup[key]; ok {
-				continue
-			}
-			seenURLInGroup[key] = struct{}{}
-			if writer != nil {
-				if _, err = writer.WriteString(parameter); err != nil {
-					return "", err
-				}
-				if _, err = writer.WriteString(stream + "\n"); err != nil {
-					return "", err
-				}
-			} else {
-				m3u = m3u + parameter + stream + "\n"
-			}
-			emittedGroupCount[group] = emittedGroupCount[group] + 1
+		if err != nil {
+			droppedByError++
+			continue
 		}
+		key := group + "|" + stream
+		if _, ok := seenURLInGroup[key]; ok {
+			droppedByDedup++
+			continue
+		}
+		seenURLInGroup[key] = struct{}{}
+		if writer != nil {
+			if _, err = writer.WriteString(parameter); err != nil {
+				file.Close()
+				return "", err
+			}
+			if _, err = writer.WriteString(stream + "\n"); err != nil {
+				file.Close()
+				return "", err
+			}
+		} else {
+			m3u = m3u + parameter + stream + "\n"
+		}
+		emittedGroupCount[group] = emittedGroupCount[group] + 1
 
+	}
+
+	if droppedByCap+droppedByDedup+droppedByError > 0 {
+		showInfo(fmt.Sprintf("buildM3U: %d active channels dropped (group cap: %d, duplicate stream in group: %d, streaming URL error: %d)",
+			droppedByCap+droppedByDedup+droppedByError, droppedByCap, droppedByDedup, droppedByError))
 	}
 
 	if writer != nil {
 		if err = writer.Flush(); err != nil {
+			file.Close()
 			return "", err
 		}
+		if err = file.Chmod(0644); err != nil {
+			file.Close()
+			return "", err
+		}
+		if err = file.Close(); err != nil {
+			return "", err
+		}
+		if err = os.Rename(file.Name(), filename); err != nil {
+			return "", err
+		}
+		// Return the content as well as writing the file: the caller
+		// serves the return value, and an empty first response (file
+		// did not exist yet) was the old behaviour.
+		content, err := os.ReadFile(filename)
+		if err != nil {
+			return "", err
+		}
+		m3u = string(content)
 	}
 
 	return
 }
 
+// probeChannel runs ffprobe against a stream URL. The probe opens a real
+// provider connection (one of the limited slots), so it is bounded: http(s)
+// URLs only (no file://, pipe:, or option injection via a leading '-'),
+// a 10s I/O timeout inside ffprobe and a 15s hard kill outside it.
 func probeChannel(request RequestStruct) (string, string, string, error) {
+
+	probeURL, err := url.Parse(request.ProbeURL)
+	if err != nil || (probeURL.Scheme != "http" && probeURL.Scheme != "https") || probeURL.Host == "" {
+		return "", "", "", fmt.Errorf("probe URL must be an http(s) URL: %s", redactLogText(request.ProbeURL))
+	}
 
 	ffmpegPath := Settings.FFmpegPath
 	ffprobePath := strings.Replace(ffmpegPath, "ffmpeg", "ffprobe", 1)
 
-	cmd := exec.Command(ffprobePath, "-v", "error", "-show_streams", "-of", "json", request.ProbeURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, ffprobePath, "-rw_timeout", "10000000", "-v", "error", "-show_streams", "-of", "json", request.ProbeURL)
+	cmd.WaitDelay = 5 * time.Second
 	output, err := cmd.Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", "", "", fmt.Errorf("ffprobe timed out after 15s for %s", redactLogText(request.ProbeURL))
+		}
 		return "", "", "", fmt.Errorf("failed to execute ffprobe: %v", err)
 	}
 
