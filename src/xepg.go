@@ -33,6 +33,10 @@ func checkXMLCompatibility(id string, body []byte) (err error) {
 		return
 	}
 
+	if len(xmltv.Channel) == 0 || len(xmltv.Program) == 0 {
+		return fmt.Errorf("refusing to replace XMLTV guide with an empty guide (%d channels, %d programmes)", len(xmltv.Channel), len(xmltv.Program))
+	}
+
 	compatibility["xmltv.channels"] = len(xmltv.Channel)
 	compatibility["xmltv.programs"] = len(xmltv.Program)
 
@@ -345,7 +349,6 @@ func createXEPGDatabase() (err error) {
 	saveMapToJSONFile(System.File.URLS, Data.Cache.StreamingURLS)
 
 	Data.Cache.Streams.Active = make([]string, 0, System.UnfilteredChannelLimit)
-	Settings = SettingsStruct{}
 	Data.XEPG.Channels, err = loadJSONFileToMap(System.File.XEPG)
 	if err != nil {
 		ShowError(err, 1004)
@@ -353,11 +356,18 @@ func createXEPGDatabase() (err error) {
 	}
 
 	settings, err := loadJSONFileToMap(System.File.Settings)
-	if err != nil || len(settings) == 0 {
-		return
+	if err != nil {
+		return err
+	}
+	if len(settings) == 0 {
+		return fmt.Errorf("settings file is empty, keeping previous settings and XEPG database untouched")
 	}
 	settings_json, _ := json.Marshal(settings)
-	json.Unmarshal(settings_json, &Settings)
+	var loadedSettings SettingsStruct
+	if err := json.Unmarshal(settings_json, &loadedSettings); err != nil {
+		return err
+	}
+	Settings = loadedSettings
 
 	// Remove duplicate channels from existing XEPG database based on new hash logic
 	removeDuplicateChannels()
@@ -752,6 +762,9 @@ func createXEPGDatabase() (err error) {
 
 // Kanäle automatisch zuordnen und das Mapping überprüfen
 func mapping() (err error) {
+	if xepgWipeGuardBlocked(len(Data.XEPG.Channels), len(Data.Cache.Streams.Active), Data.XEPG.Channels == nil) {
+		return fmt.Errorf("XEPG mapping aborted: no active streams collected while the database holds %d channels, keeping the existing mapping untouched", len(Data.XEPG.Channels))
+	}
 	showInfo("XEPG:" + "Map channels")
 
 	for xepg, dxc := range Data.XEPG.Channels {
@@ -1739,8 +1752,26 @@ func createM3UFile() {
 	return
 }
 
+// xepgWipeGuardBlocked reports whether mapping/cleanup must abort instead of
+// deleting channels: a nil database (failed load) must never be saved back
+// over the file on disk, and zero collected active streams against a
+// non-empty database means an upstream failure, not a legitimate removal of
+// every channel. A genuinely empty database with zero streams (first run)
+// is not blocked.
+func xepgWipeGuardBlocked(channelCount, activeStreamCount int, databaseNil bool) bool {
+	if databaseNil {
+		return true
+	}
+	return channelCount > 0 && activeStreamCount == 0
+}
+
 // XEPG Datenbank bereinigen
 func cleanupXEPG() {
+
+	if xepgWipeGuardBlocked(len(Data.XEPG.Channels), len(Data.Cache.Streams.Active), Data.XEPG.Channels == nil) {
+		ShowError(fmt.Errorf("XEPG cleanup aborted: no active streams collected while the database holds %d channels, keeping the existing mapping untouched", len(Data.XEPG.Channels)), 000)
+		return
+	}
 
 	var sourceIDs []string
 

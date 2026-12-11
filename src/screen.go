@@ -11,6 +11,7 @@ import (
 )
 
 func showInfo(str string) {
+	str = redactLogText(str)
 	infoMutex.Lock()
 	defer infoMutex.Unlock()
 
@@ -45,6 +46,7 @@ func showInfo(str string) {
 }
 
 func showDebug(str string, level int) {
+	str = redactLogText(str)
 
 	if System.Flag.Debug < level {
 		return
@@ -79,6 +81,7 @@ func showDebug(str string, level int) {
 }
 
 func showHighlight(str string) {
+	str = redactLogText(str)
 
 	var max = 23
 	var msg = strings.SplitN(str, ":", 2)
@@ -138,7 +141,7 @@ func ShowError(err error, errCode int) {
 	var mutex = sync.RWMutex{}
 
 	var errMsg = getErrMsg(errCode)
-	var logMsg = fmt.Sprintf("[%s] [ERROR] %s (%s) - EC: %d", System.Name, err, errMsg, errCode)
+	var logMsg = redactLogText(fmt.Sprintf("[%s] [ERROR] %s (%s) - EC: %d", System.Name, err, errMsg, errCode))
 
 	printLogOnScreen(logMsg, "error")
 

@@ -108,6 +108,9 @@ func getProviderData(fileType, fileID string) (err error) {
 			if err != nil {
 				return err
 			}
+			if len(newM3u) == 0 {
+				return fmt.Errorf("refusing to replace playlist with an empty M3U (0 channels parsed)")
+			}
 
 			var m3uContent strings.Builder
 			m3uContent.WriteString("#EXTM3U\n")
@@ -131,7 +134,11 @@ func getProviderData(fileType, fileID string) (err error) {
 			body = m3uBytes
 
 		case "hdhr":
-			_, err = jsonToInterface(string(body))
+			var lineup interface{}
+			lineup, err = jsonToInterface(string(body))
+			if err == nil {
+				err = validateHDHRLineup(lineup)
+			}
 
 		case "xmltv":
 			err = checkXMLCompatibility(id, body)
@@ -361,7 +368,7 @@ func downloadFileFromServer(providerURL string, proxyUrl string) (filename strin
 	resp.Header.Set("User-Agent", Settings.UserAgent)
 
 	if resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("%d: %s %s", resp.StatusCode, providerURL, http.StatusText(resp.StatusCode))
+		err = fmt.Errorf("%d: %s %s", resp.StatusCode, redactLogText(providerURL), http.StatusText(resp.StatusCode))
 		return
 	}
 
@@ -386,4 +393,18 @@ func downloadFileFromServer(providerURL string, proxyUrl string) (filename strin
 	}
 
 	return
+}
+
+// validateHDHRLineup refuses a lineup payload that is not a non-empty JSON
+// array, so an empty or malformed-but-valid response cannot replace the
+// previously downloaded lineup.
+func validateHDHRLineup(lineup interface{}) error {
+	entries, ok := lineup.([]interface{})
+	if !ok {
+		return fmt.Errorf("refusing to replace HDHR lineup: payload is not a JSON array")
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("refusing to replace HDHR lineup with an empty lineup (0 entries)")
+	}
+	return nil
 }

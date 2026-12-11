@@ -261,6 +261,61 @@ func jsonToInterface(content string) (tmpMap interface{}, err error) {
 
 }
 
+// writeFileAtomic replaces filename with data atomically: the content is
+// written to a temporary file in the same directory, flushed to disk, then
+// renamed over the target. A crash, kill or redeploy at any point leaves
+// either the old file or the new file in place, never a truncated one.
+// The permissions of an existing target are preserved; a new file gets perm.
+func writeFileAtomic(filename string, data []byte, perm os.FileMode) error {
+
+	if info, err := os.Stat(filename); err == nil {
+		perm = info.Mode().Perm()
+	}
+
+	dir := filepath.Dir(filename)
+
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(filename)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+
+	// Best-effort cleanup; after a successful rename tmpName no longer exists.
+	defer os.Remove(tmpName)
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	if err := os.Rename(tmpName, filename); err != nil {
+		return err
+	}
+
+	// Flush the directory entry so the rename itself survives a crash.
+	// Best effort: not supported on every platform.
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+
+	return nil
+}
+
 func saveMapToJSONFile(file string, tmpMap interface{}) error {
 
 	var filename = getPlatformFile(file)
@@ -270,13 +325,7 @@ func saveMapToJSONFile(file string, tmpMap interface{}) error {
 		return err
 	}
 
-	os.Create(filename)
-	err = os.WriteFile(filename, []byte(jsonString), 0644)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return writeFileAtomic(filename, jsonString, 0644)
 }
 
 func loadJSONFileToMap(file string) (tmpMap map[string]interface{}, err error) {
@@ -309,7 +358,7 @@ func readByteFromFile(file string) (content []byte, err error) {
 func writeByteToFile(file string, data []byte) (err error) {
 
 	var filename = getPlatformFile(file)
-	err = os.WriteFile(filename, data, 0644)
+	err = writeFileAtomic(filename, data, 0644)
 
 	return
 }
