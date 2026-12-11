@@ -245,6 +245,152 @@ func (index *xmltvChannelIndex) lookup(tvgID string) (file, channelID string, ok
 	return "", "", false
 }
 
+// mappingResolves reports whether a channel's stored guide mapping still
+// exists in the provider XMLTV mapping (file present, channel ID present
+// in that file). Dummy/live mappings resolve by construction.
+func mappingResolves(xmltvMapping map[string]interface{}, channel XEPGChannelStruct) bool {
+	if channel.XmltvFile == "Threadfin Dummy" || channel.Live {
+		return true
+	}
+	if isUnmappedMapping(channel.XmltvFile, channel.XMapping) {
+		return false
+	}
+	if value, ok := xmltvMapping[channel.XmltvFile].(map[string]interface{}); ok {
+		_, ok := value[channel.XMapping].(map[string]interface{})
+		return ok
+	}
+	return false
+}
+
+// guideNoProgramReason names why an emitted guide channel has no
+// programmes, for the nominative log in createXMLTVFile (F9): no mapping
+// at all, a mapping that no longer resolves in the provider guide, or a
+// resolved mapping whose guide channel simply carries no programmes.
+func guideNoProgramReason(xmltvMapping map[string]interface{}, channel XEPGChannelStruct) string {
+	if isUnmappedMapping(channel.XmltvFile, channel.XMapping) {
+		return "no guide mapping"
+	}
+	if !mappingResolves(xmltvMapping, channel) {
+		return fmt.Sprintf("guide mapping %s/%s no longer resolves", channel.XmltvFile, channel.XMapping)
+	}
+	return "mapped guide channel has no programmes"
+}
+
+// parseXEPGID extracts the numeric suffix of an "x-ID.<n>" channel ID.
+func parseXEPGID(id string) (int, bool) {
+	if !strings.HasPrefix(id, "x-ID.") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(id, "x-ID."))
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// xepgNextIDFile is the sidecar persisting the next x-ID to hand out, so
+// an ID freed by duplicate removal, cleanup expiry or manual deletion is
+// never reissued to a different channel (F9: Jellyfin favorites and guide
+// entries key on channelID="x-ID.<n>"). It lives next to xepg.json; a
+// missing or unreadable file falls back to max(existing)+1, which is the
+// pre-F9 behaviour for databases written before the sidecar existed.
+func xepgNextIDFile() string {
+	return System.File.XEPG + ".nextid"
+}
+
+func loadXEPGNextID(channels map[string]interface{}) int {
+	next := 0
+	for id := range channels {
+		if n, ok := parseXEPGID(id); ok && n+1 > next {
+			next = n + 1
+		}
+	}
+	if body, err := os.ReadFile(xepgNextIDFile()); err == nil {
+		if persisted, err := strconv.Atoi(strings.TrimSpace(string(body))); err == nil && persisted > next {
+			next = persisted
+		}
+	}
+	return next
+}
+
+func saveXEPGNextID(next int) error {
+	return writeFileAtomic(xepgNextIDFile(), []byte(strconv.Itoa(next)+"\n"), 0600)
+}
+
+// sameChannelNameNumber reports whether two channels sharing an identity
+// hash are exact duplicates for display purposes: same normalized name
+// and same channel number. A hash twin whose name or number differs is a
+// distinct lineup entry (backup variant) and must not be deleted (F9).
+func sameChannelNameNumber(a, b XEPGChannelStruct) bool {
+	nameA := a.XName
+	if nameA == "" {
+		nameA = a.TvgName
+	}
+	nameB := b.XName
+	if nameB == "" {
+		nameB = b.TvgName
+	}
+	if normalizeEPGKey(nameA) != normalizeEPGKey(nameB) {
+		return false
+	}
+	if a.XChannelID == b.XChannelID {
+		return true
+	}
+	numA, errA := strconv.ParseFloat(a.XChannelID, 64)
+	numB, errB := strconv.ParseFloat(b.XChannelID, 64)
+	return errA == nil && errB == nil && numA == numB
+}
+
+// staleAmbiguousURLChannels names stored channels whose URL refresh was
+// skipped as ambiguous (M25) AND whose stored URL no longer appears among
+// the streams sharing their key: those are the backups that will fail to
+// play if the provider rotated. Ambiguous channels whose URL is still in
+// the playlist are current and are not named. No URL is rewritten here:
+// with several streams and several stored channels on one key there is no
+// safe pairing, so the log is the treatment (F9).
+func staleAmbiguousURLChannels(streams []M3UChannelStructXEPG, dbChannels map[string]XEPGChannelStruct) []string {
+	streamURLsByKey := make(map[string]map[string]bool)
+	streamCounts := make(map[string]int)
+	for _, stream := range streams {
+		key := channelMatchKey(stream.TvgID, stream.TvgName)
+		if key == "" {
+			continue
+		}
+		streamCounts[key]++
+		if streamURLsByKey[key] == nil {
+			streamURLsByKey[key] = make(map[string]bool)
+		}
+		streamURLsByKey[key][stream.URL] = true
+	}
+	dbCounts := make(map[string]int)
+	for _, channel := range dbChannels {
+		key := channelMatchKey(channel.TvgID, channel.TvgName)
+		if key == "" {
+			continue
+		}
+		dbCounts[key]++
+	}
+	var stale []string
+	for id, channel := range dbChannels {
+		key := channelMatchKey(channel.TvgID, channel.TvgName)
+		if key == "" || (streamCounts[key] == 1 && dbCounts[key] == 1) || dbCounts[key] == 0 {
+			continue
+		}
+		if streamCounts[key] == 0 {
+			continue // channel vanished: quarantine/cleanup territory, not URL refresh
+		}
+		if !streamURLsByKey[key][channel.URL] {
+			name := channel.XName
+			if name == "" {
+				name = channel.TvgName
+			}
+			stale = append(stale, fmt.Sprintf("%s (%s, key %q)", id, name, key))
+		}
+	}
+	sort.Strings(stale)
+	return stale
+}
+
 // channelNumberAllocator tracks every channel number already in use so a
 // number is never handed out twice. Numbers are tracked both as strings
 // (the emitted XMLTV channel ID) and as floats ("101" and "101.0" are the
@@ -1015,6 +1161,9 @@ func createXEPGDatabase() (err error) {
 	rewrites, ambiguousKeys := uniqueURLRewrites(streams, dbChannels)
 	if ambiguousKeys > 0 {
 		showInfo(fmt.Sprintf("XEPG:Skipped URL refresh for %d ambiguous tvg-id/name keys (backup channels keep their own URLs)", ambiguousKeys))
+		for _, stale := range staleAmbiguousURLChannels(streams, dbChannels) {
+			showInfo(fmt.Sprintf("XEPG:Ambiguous URL refresh, stored URL no longer in playlist for %s; left unchanged, manual check advised", stale))
+		}
 	}
 	urlsChanged := false
 	for id, xepgChannel := range dbChannels {
@@ -1033,9 +1182,12 @@ func createXEPGDatabase() (err error) {
 		}
 	}
 
-	// Monotonic ID scan: IDs are only ever added during a refresh, so the
-	// search never restarts from zero for each new channel.
-	nextXEPGID := 0
+	// Never reissue an x-ID (F9): allocation starts above every ID in
+	// the database AND above the persisted high-water mark, so an ID
+	// freed by duplicate removal earlier in this refresh, by cleanup
+	// expiry or by manual deletion never lands on a different channel.
+	// Jellyfin favorites/guide entries key on channelID="x-ID.<n>".
+	nextXEPGID := loadXEPGNextID(channels)
 	createNewID := func() string {
 		for {
 			id := "x-ID." + strconv.FormatInt(int64(nextXEPGID), 10)
@@ -1090,7 +1242,17 @@ func createXEPGDatabase() (err error) {
 	// shared indexes, all built once for the whole refresh (M29).
 	xepgChannelsValuesMap := make(map[string]XEPGChannelStruct, len(dbChannels))
 	for _, channel := range dbChannels {
-		xepgChannelsValuesMap[channelIdentityHash(channel.URL, channel.TvgID, channel.FileM3UID)] = channel
+		hash := channelIdentityHash(channel.URL, channel.TvgID, channel.FileM3UID)
+		// Duplicate entries for one stream (F7): a mapped active
+		// channel, possibly quarantined, always wins over an
+		// inactive duplicate created while its identity did not
+		// match, so restoration is deterministic instead of
+		// map-iteration luck. The inactive duplicate stays stored
+		// and harmless; it is never emitted.
+		if existing, ok := xepgChannelsValuesMap[hash]; ok && existing.XActive && !channel.XActive {
+			continue
+		}
+		xepgChannelsValuesMap[hash] = channel
 	}
 	identityIndex := buildChannelIdentityIndex(dbChannels, streams)
 	inactiveURLs := inactiveStreamURLSet()
@@ -1277,6 +1439,9 @@ func createXEPGDatabase() (err error) {
 	if err != nil {
 		return
 	}
+	if err := saveXEPGNextID(nextXEPGID); err != nil {
+		ShowError(fmt.Errorf("XEPG:could not persist next channel ID counter: %w", err), 000)
+	}
 
 	return
 }
@@ -1357,6 +1522,25 @@ func mapping() (err error) {
 	xmltvIndex := buildXMLTVChannelIndex(xmltvMapping)
 	var backupIndex *backupStreamIndex // built lazily, only if a channel names a backup
 
+	// Guide remap candidates (F9): active channels whose stored guide
+	// mapping no longer resolves in the provider XMLTV (provider renamed
+	// the guide ID while the stream was fallback-matched). Counted by
+	// normalized tvg-id first: remapping only happens when the match is
+	// unique on the channel side too, never by guessing between backups.
+	guideRemapNeed := make(map[string]int)
+	for _, dxc := range channels {
+		var candidate XEPGChannelStruct
+		if err := json.Unmarshal([]byte(mapToJSON(dxc)), &candidate); err != nil {
+			continue
+		}
+		if candidate.XActive && !candidate.XHideChannel && !channelInQuarantine(candidate) &&
+			hasRealMapping(candidate) && !mappingResolves(xmltvMapping, candidate) {
+			if key := normalizeEPGKey(candidate.TvgID); key != "" {
+				guideRemapNeed[key]++
+			}
+		}
+	}
+
 	for xepg, dxc := range channels {
 
 		var xepgChannel XEPGChannelStruct
@@ -1423,10 +1607,22 @@ func mapping() (err error) {
 			// Category from the group filter, unless the mapped XMLTV
 			// channel no longer exists (then the mapping is left as-is
 			// for the user to fix, as before).
-			mappingExists := file == "Threadfin Dummy" || xepgChannel.Live
-			if !mappingExists {
-				if value, ok := xmltvMapping[file].(map[string]interface{}); ok {
-					if _, ok := value[mapping].(map[string]interface{}); ok {
+			mappingExists := mappingResolves(xmltvMapping, xepgChannel)
+			if !mappingExists && hasRealMapping(xepgChannel) {
+				// Broken real mapping (F9): try to re-resolve by
+				// normalized tvg-id, unique on both sides only. An
+				// active channel left unmapped by hand ("-") is a
+				// manual choice and is never forced here; ambiguity
+				// leaves the mapping untouched and is logged by name
+				// at guide generation.
+				key := normalizeEPGKey(xepgChannel.TvgID)
+				if key != "" && guideRemapNeed[key] == 1 {
+					if newFile, newMapping, ok := xmltvIndex.lookup(xepgChannel.TvgID); ok {
+						showInfo(fmt.Sprintf("XEPG:Guide mapping for %s (%s) no longer resolves (%s/%s), remapped by tvg-id to %s/%s", xepg, xepgChannel.XName, file, mapping, newFile, newMapping))
+						xepgChannel.XmltvFile = newFile
+						xepgChannel.XMapping = newMapping
+						file = newFile
+						mapping = newMapping
 						mappingExists = true
 					}
 				}
@@ -1648,6 +1844,7 @@ func createXMLTVFile() (err error) {
 		return entries[i].ch.XEPG < entries[j].ch.XEPG
 	})
 
+	emittedGuideChannels := 0
 	for _, e := range entries {
 		xepgChannel := e.ch
 		if channelEmittedInGuide(xepgChannel) {
@@ -1663,10 +1860,12 @@ func createXMLTVFile() (err error) {
 			if _, err = writer.WriteString("\n"); err != nil {
 				return err
 			}
+			emittedGuideChannels++
 		}
 	}
 
 	var channelsWithoutPrograms, programErrors int
+	xmltvMapping := snapshotXMLTVMapping()
 	for _, e := range entries {
 		xepgChannel := e.ch
 		if channelEmittedInGuide(xepgChannel) {
@@ -1678,6 +1877,7 @@ func createXMLTVFile() (err error) {
 			}
 			if len(tmpProgram.Program) == 0 {
 				channelsWithoutPrograms++
+				showInfo(fmt.Sprintf("XEPG:Guide channel %s (%s, number %s) has no programmes: %s", xepgChannel.XEPG, xepgChannel.XName, xepgChannel.XChannelID, guideNoProgramReason(xmltvMapping, xepgChannel)))
 			}
 			for _, program := range tmpProgram.Program {
 				programBytes, marshalErr := xml.MarshalIndent(program, "  ", "    ")
@@ -1714,6 +1914,13 @@ func createXMLTVFile() (err error) {
 	}
 	if err = xmlFile.Close(); err != nil {
 		return err
+	}
+	// Empty-guide guard (F7), same spirit as buildM3U: never replace
+	// a guide holding channels with a zero-channel guide. The old
+	// file (and its .gz) stays served; first boot is unaffected.
+	if emittedGuideChannels == 0 && fileContainsMarker(System.File.XML, "<channel") {
+		ShowError(fmt.Errorf("XEPG:Guide generation produced zero channels; keeping the existing guide %s instead of overwriting it", System.File.XML), 000)
+		return nil
 	}
 	if err = os.Rename(tmpPath, System.File.XML); err != nil {
 		return err
@@ -2400,6 +2607,45 @@ func setQuarantineStamp(channels map[string]interface{}, id string, channel XEPG
 	channels[id] = channel
 }
 
+// massQuarantineBlocked is the circuit breaker against mass quarantine
+// (F7): if more than half of the stored channels would newly enter
+// quarantine (or be deleted) in a single cleanup while at least half as
+// many active streams were collected, the signature is an identity
+// mismatch (parser/URL/tvg-id change), not a provider removing its
+// lineup — a legitimate removal of over half the channels also drops
+// the active stream count below half the stored count and passes.
+// Below 20 stored channels the sample is too small to judge and normal
+// quarantine applies. Aborting keeps the previous mapping served; a
+// legitimate mass removal that still trips the breaker (other sources
+// keeping the active count high) is resolved by deleting the channels
+// in the UI, which the abort log states.
+func massQuarantineBlocked(stored, newlyAbsent, activeStreams int) bool {
+	if stored < 20 {
+		return false
+	}
+	return newlyAbsent*2 > stored && activeStreams*2 >= stored
+}
+
+// fileContainsMarker reports whether the file at path contains marker,
+// streaming so a large playlist or guide is never loaded whole. A
+// missing or unreadable file reports false: the empty-output guards
+// only protect an existing non-empty file (first boot stays allowed).
+func fileContainsMarker(path, marker string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		if strings.Contains(scanner.Text(), marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // XEPG Datenbank bereinigen
 func cleanupXEPG() {
 
@@ -2433,42 +2679,60 @@ func cleanupXEPG() {
 	activeCount := 0
 	now := time.Now()
 
+	// Two passes (F7): decide every channel's fate first, apply after
+	// the mass-quarantine breaker has had its say, so an aborted
+	// cleanup stamps and saves nothing.
+	type cleanupDecision struct {
+		id      string
+		channel XEPGChannelStruct
+		present bool
+		keep    bool
+		stamp   int64
+	}
+	decisions := make([]cleanupDecision, 0, len(channels))
+	newlyAbsent := 0
 	for id, dxc := range channels {
-
 		var xepgChannel XEPGChannelStruct
-		err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
-		if err == nil {
-
-			if xepgChannel.TvgName == "" {
-				xepgChannel.TvgName = xepgChannel.Name
-			}
-
-			m3uChannelHash := channelIdentityHash(xepgChannel.URL, xepgChannel.TvgID, xepgChannel.FileM3UID)
-
-			// A channel absent from the active streams (or whose
-			// source was removed) is quarantined instead of deleted
-			// (M26): mapping and number are kept for 30 days, excluded
-			// from lineup and guide, restored intact on reappearance,
-			// deleted for good only after 30 continuous days absent.
-			present := activeHashes[m3uChannelHash] && sourceIDs[xepgChannel.FileM3UID]
-			keep, stamp := quarantineAction(xepgChannel.QuarantineSince, present, now)
-			switch {
-			case !keep:
-				delete(channels, id)
-				showInfo(fmt.Sprintf("XEPG:Channel %s (%s) deleted after 30 days in quarantine", id, xepgChannel.XName))
-			case stamp != xepgChannel.QuarantineSince:
-				setQuarantineStamp(channels, id, xepgChannel, stamp)
-				if stamp > 0 {
-					showInfo(fmt.Sprintf("XEPG:Channel %s (%s) vanished, mapping quarantined for 30 days", id, xepgChannel.XName))
-				}
-			}
-
-			if keep && present && xepgChannel.XActive && !xepgChannel.XHideChannel {
-				activeCount++
-			}
-
+		if err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel); err != nil {
+			continue
 		}
+		if xepgChannel.TvgName == "" {
+			xepgChannel.TvgName = xepgChannel.Name
+		}
+		m3uChannelHash := channelIdentityHash(xepgChannel.URL, xepgChannel.TvgID, xepgChannel.FileM3UID)
 
+		// A channel absent from the active streams (or whose
+		// source was removed) is quarantined instead of deleted
+		// (M26): mapping and number are kept for 30 days, excluded
+		// from lineup and guide, restored intact on reappearance,
+		// deleted for good only after 30 continuous days absent.
+		present := activeHashes[m3uChannelHash] && sourceIDs[xepgChannel.FileM3UID]
+		keep, stamp := quarantineAction(xepgChannel.QuarantineSince, present, now)
+		if !keep || (stamp > 0 && xepgChannel.QuarantineSince == 0) {
+			newlyAbsent++
+		}
+		decisions = append(decisions, cleanupDecision{id: id, channel: xepgChannel, present: present, keep: keep, stamp: stamp})
+	}
+
+	if massQuarantineBlocked(len(decisions), newlyAbsent, len(cacheActive)) {
+		ShowError(fmt.Errorf("XEPG cleanup aborted: %d of %d stored channels would enter quarantine or be deleted in one cleanup while %d active streams were collected; this looks like a channel identity mismatch, not a provider removal, so the existing mapping is kept untouched. If the provider really removed these channels, delete them in the UI", newlyAbsent, len(decisions), len(cacheActive)), 000)
+		return
+	}
+
+	for _, d := range decisions {
+		switch {
+		case !d.keep:
+			delete(channels, d.id)
+			showInfo(fmt.Sprintf("XEPG:Channel %s (%s) deleted after 30 days in quarantine", d.id, d.channel.XName))
+		case d.stamp != d.channel.QuarantineSince:
+			setQuarantineStamp(channels, d.id, d.channel, d.stamp)
+			if d.stamp > 0 {
+				showInfo(fmt.Sprintf("XEPG:Channel %s (%s) vanished, mapping quarantined for 30 days", d.id, d.channel.XName))
+			}
+		}
+		if d.keep && d.present && d.channel.XActive && !d.channel.XHideChannel {
+			activeCount++
+		}
 	}
 
 	publishXEPGChannels(channels)
@@ -2494,12 +2758,25 @@ func cleanupXEPG() {
 func removeDuplicateChannels(channels map[string]interface{}) {
 	showInfo("XEPG:" + "Remove duplicate channels")
 
-	// Track channels by hash to identify exact duplicates (same URL + name + source)
-	hashToChannelID := make(map[string]string)
+	// Track channels by hash to identify exact duplicates (same URL +
+	// tvg-id + source). A hash twin whose name or number differs is a
+	// distinct lineup entry (backup variant converged onto the same
+	// provider URL by identity matching) and is kept (F9): deleting it
+	// made lineup entries vanish from Jellyfin while Plex played on its
+	// cached lineup. Only exact name+number twins are deduplicated.
+	// Iteration is sorted so the kept channel is deterministic.
+	hashToChannelIDs := make(map[string][]string)
 	var channelsToRemove []string
 	var duplicatesFound int
 
-	for id, dxc := range channels {
+	sortedIDs := make([]string, 0, len(channels))
+	for id := range channels {
+		sortedIDs = append(sortedIDs, id)
+	}
+	sort.Strings(sortedIDs)
+
+	for _, id := range sortedIDs {
+		dxc := channels[id]
 		var xepgChannel XEPGChannelStruct
 		err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
 		if err != nil {
@@ -2512,12 +2789,22 @@ func removeDuplicateChannels(channels map[string]interface{}) {
 
 		channelHash := channelIdentityHash(xepgChannel.URL, xepgChannel.TvgID, xepgChannel.FileM3UID)
 
-		// Check for hash-based duplicates (exact same content)
-		if existingChannelID, exists := hashToChannelID[channelHash]; exists {
-			channelsToRemove = append(channelsToRemove, handleDuplicate(channels, id, existingChannelID, "hash"))
-			duplicatesFound++
-		} else {
-			hashToChannelID[channelHash] = id
+		removed := false
+		for _, existingChannelID := range hashToChannelIDs[channelHash] {
+			existingChannel := getChannelByID(channels, existingChannelID)
+			if existingChannel == nil {
+				continue
+			}
+			if sameChannelNameNumber(xepgChannel, *existingChannel) {
+				channelsToRemove = append(channelsToRemove, handleDuplicate(channels, id, existingChannelID, "hash"))
+				duplicatesFound++
+				removed = true
+				break
+			}
+			showInfo(fmt.Sprintf("XEPG:Keeping hash twin %s (%s, number %s): name or number differs from %s (%s, number %s), distinct lineup entry", id, xepgChannel.XName, xepgChannel.XChannelID, existingChannelID, existingChannel.XName, existingChannel.XChannelID))
+		}
+		if !removed {
+			hashToChannelIDs[channelHash] = append(hashToChannelIDs[channelHash], id)
 		}
 
 		// DISABLED: Name-based duplicate removal - backup channels with different URLs are legitimate

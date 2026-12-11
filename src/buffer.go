@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -124,21 +125,95 @@ func clampTuner(tuner int) int {
 	return tuner
 }
 
+// Active segment writers per folder, and folders whose removal was
+// requested while a writer was still open. avfs memfs delete() sets
+// the file node's data to nil without holding the node lock, so
+// RemoveAll on a folder whose segment file is open for writing makes
+// the writer's next Write panic with slice bounds out of range
+// [offset:0] and kills the whole process (field panic 2026-12-11,
+// right after the last client left and the kill path removed the
+// folder under the still-running ffmpeg writer). Folder removal is
+// therefore deferred until the last writer of that folder exits;
+// the writer notices the missing clients on its 250 ms ticker and
+// stops on its own, so the deferral is short and bounded.
+var bufferWritersMu sync.Mutex
+var bufferWriters = make(map[string]int)
+var bufferFolderRemovalPending = make(map[string]bool)
+
+// bufferFolderPath normalizes a stream folder to the path handed to
+// RemoveAll. getPlatformPath drops the last element, which is
+// correct only for the trailing-separator form bufferingStream
+// creates ("<temp>/<playlist>/<md5>-<generation>/"). Without the
+// separator it would delete the parent playlist folder and every
+// sibling stream.
+func bufferFolderPath(folder string) string {
+	if strings.HasSuffix(folder, "/") || strings.HasSuffix(folder, "\\") {
+		return getPlatformPath(folder)
+	}
+	return folder
+}
+
+func registerBufferWriter(folder string) {
+	if !safeBufferFolder(folder) {
+		return
+	}
+	bufferWritersMu.Lock()
+	bufferWriters[bufferFolderPath(folder)]++
+	bufferWritersMu.Unlock()
+}
+
+func unregisterBufferWriter(folder string) {
+	if !safeBufferFolder(folder) {
+		return
+	}
+	path := bufferFolderPath(folder)
+	bufferWritersMu.Lock()
+	if bufferWriters[path] > 1 {
+		bufferWriters[path]--
+		bufferWritersMu.Unlock()
+		return
+	}
+	delete(bufferWriters, path)
+	remove := bufferFolderRemovalPending[path]
+	delete(bufferFolderRemovalPending, path)
+	bufferWritersMu.Unlock()
+	if remove && bufferVFS != nil {
+		_ = bufferVFS.RemoveAll(path)
+	}
+}
+
 // removeBufferFolder deletes a stream segment folder, refusing unsafe
-// paths. Errors are ignored: the folder may already be gone.
+// paths. If a segment writer is still active in the folder, the
+// removal is deferred until that writer exits (see bufferWriters).
+// Errors are ignored: the folder may already be gone.
 func removeBufferFolder(folder string) {
 	if !safeBufferFolder(folder) || bufferVFS == nil {
 		return
 	}
-	// getPlatformPath drops the last element, which is correct only
-	// for the trailing-separator form bufferingStream creates
-	// ("<temp>/<playlist>/<md5>/"). Without the separator it would
-	// delete the parent playlist folder and every sibling stream.
-	path := folder
-	if strings.HasSuffix(folder, "/") || strings.HasSuffix(folder, "\\") {
-		path = getPlatformPath(folder)
+	path := bufferFolderPath(folder)
+	bufferWritersMu.Lock()
+	if bufferWriters[path] > 0 {
+		bufferFolderRemovalPending[path] = true
+		bufferWritersMu.Unlock()
+		return
 	}
+	bufferWritersMu.Unlock()
 	_ = bufferVFS.RemoveAll(path)
+}
+
+// writeBufferSegment writes one chunk to the open segment file. The
+// recover is belt-and-braces for the avfs memfs delete-without-lock
+// bug: folder removal is deferred while a writer is registered, but
+// no other removal path (stale handler deleting old segments, a
+// future call site) may ever take the whole process down with it.
+func writeBufferSegment(f interface{ Write([]byte) (int, error) }, data []byte) (n int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			n = 0
+			err = fmt.Errorf("segment write failed: %v", r)
+		}
+	}()
+	return f.Write(data)
 }
 
 func getActiveClientCount() (count int) {
@@ -406,7 +481,13 @@ func admitStream(template Playlist, streamingURL string, backupStream1 *BackupSt
 		PlaylistName:   playlist.PlaylistName,
 		Generation:     nextStreamGeneration(),
 	}
-	stream.Folder = playlist.Folder + stream.MD5 + string(os.PathSeparator)
+	// Folder per incarnation: a previous writer of the same channel
+	// may still be draining after its entry was deleted, and sharing
+	// the folder would let the new start truncate its segment file
+	// under it (same memfs panic) or let its handlers read stale
+	// segments. Restream joins reuse the stored stream, folder
+	// included.
+	stream.Folder = playlist.Folder + stream.MD5 + "-" + strconv.FormatUint(stream.Generation, 10) + string(os.PathSeparator)
 
 	playlist.Streams[streamID] = stream
 	playlist.Clients[streamID] = ThisClient{Connection: 1}
@@ -1740,6 +1821,11 @@ func thirdPartyBuffer(streamID int, playlistID string, useBackup bool, backupNum
 
 	}()
 
+	// From here on this goroutine writes segment files in tmpFolder:
+	// folder removal by kill/cleanup paths must defer until we exit.
+	registerBufferWriter(tmpFolder)
+	defer unregisterBufferWriter(tmpFolder)
+
 	f, err = bufferVFS.OpenFile(tmpFile, os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		// Was panic(err): a panic in this goroutine crashes the
@@ -1847,7 +1933,7 @@ func thirdPartyBuffer(streamID int, playlistID string, useBackup bool, backupNum
 
 				fileSize = fileSize + len(result.data)
 
-				if _, err := f.Write(result.data); err != nil {
+				if _, err := writeBufferSegment(f, result.data); err != nil {
 					killCmd()
 					closeDone()
 					_ = cmd.Wait()

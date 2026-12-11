@@ -410,6 +410,24 @@ func buildM3U(groups []string) (m3u string, err error) {
 		if err = file.Close(); err != nil {
 			return "", err
 		}
+		// Empty-playlist guard (F7): a build that emitted zero
+		// channels must never overwrite a threadfin.m3u that holds
+		// channels — clients fetching it (Jellyfin) reject a
+		// header-only playlist as an unreachable provider. The old
+		// file stays served and is returned; first boot, where no
+		// non-empty file exists, writes the empty playlist as before.
+		emitted := 0
+		for _, n := range emittedGroupCount {
+			emitted += n
+		}
+		if emitted == 0 && fileContainsMarker(filename, "#EXTINF") {
+			ShowError(fmt.Errorf("buildM3U: generated playlist has zero channels; keeping the existing %s instead of overwriting it", filename), 000)
+			content, readErr := os.ReadFile(filename)
+			if readErr != nil {
+				return "", readErr
+			}
+			return string(content), nil
+		}
 		if err = os.Rename(file.Name(), filename); err != nil {
 			return "", err
 		}
