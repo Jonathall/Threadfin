@@ -464,8 +464,18 @@ func readStringFromFile(file string) (str string, err error) {
 // Netzwerk
 func resolveHostIP() error {
 	// An IP given via -bind must survive enumeration: it is the address
-	// the webserver binds and SSDP announces.
+	// the webserver binds and SSDP announces. The wildcard addresses
+	// are not an explicit bind though: the Docker image passes
+	// -bind=0.0.0.0 by default, and keeping it as System.IPAddress
+	// poisoned the global domain, so every stream URL in the served
+	// M3U pointed at http://0.0.0.0:34400 and no client could play.
+	// Treat wildcards like no bind and let enumeration pick the real
+	// interface address, as upstream did.
 	boundIP := System.IPAddress
+	if boundIP == "0.0.0.0" || boundIP == "::" {
+		boundIP = ""
+		System.IPAddress = ""
+	}
 
 	interfaces, err := net.Interfaces()
 	if err != nil {
