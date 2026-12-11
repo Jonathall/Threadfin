@@ -134,11 +134,11 @@ func Stream(w http.ResponseWriter, r *http.Request) {
 
 	systemMutex.Lock()
 	forceHttps := Settings.ForceHttps
-    noStreamHttps := Settings.ExcludeStreamHttps
+	noStreamHttps := Settings.ExcludeStreamHttps
 	systemMutex.Unlock()
 
 	// Dont Change Source M3Us to use HTTPs when forceHttps set and Exclude Streams from https
-    if forceHttps && noStreamHttps == false {
+	if forceHttps && noStreamHttps == false {
 		u, err := url.Parse(streamInfo.URL)
 		if err == nil {
 			u.Scheme = "https"
@@ -175,7 +175,7 @@ func Stream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var playListBuffer string
-	systemMutex.Lock()
+	settingsFilesMutex.RLock()
 	playListInterface := Settings.Files.M3U[streamInfo.PlaylistID]
 	if playListInterface == nil {
 		playListInterface = Settings.Files.HDHR[streamInfo.PlaylistID]
@@ -188,7 +188,7 @@ func Stream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	systemMutex.Unlock()
+	settingsFilesMutex.RUnlock()
 
 	switch playListBuffer {
 	case "-":
@@ -494,7 +494,7 @@ func WS(w http.ResponseWriter, r *http.Request) {
 			// Reset cache for urls.json
 			var filename = getPlatformFile(System.Folder.Config + "urls.json")
 			saveMapToJSONFile(filename, make(map[string]StreamInfo))
-			Data.Cache.StreamingURLS = make(map[string]StreamInfo)
+			resetStreamingURLS()
 
 			err = saveFiles(request, "m3u")
 			if err == nil {
@@ -506,7 +506,7 @@ func WS(w http.ResponseWriter, r *http.Request) {
 			// Reset cache for urls.json
 			var filename = getPlatformFile(System.Folder.Config + "urls.json")
 			saveMapToJSONFile(filename, make(map[string]StreamInfo))
-			Data.Cache.StreamingURLS = make(map[string]StreamInfo)
+			resetStreamingURLS()
 
 			err = updateFile(request, "m3u")
 			if err == nil {
@@ -560,9 +560,7 @@ func WS(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "resetLogs":
-			WebScreenLog.Log = make([]string, 0)
-			WebScreenLog.Errors = 0
-			WebScreenLog.Warnings = 0
+			resetWebLog()
 			response.OpenMenu = strconv.Itoa(indexOfString("log", System.WEB.Menu))
 
 		case "ThreadfinBackup":
@@ -573,9 +571,7 @@ func WS(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "ThreadfinRestore":
-			WebScreenLog.Log = make([]string, 0)
-			WebScreenLog.Errors = 0
-			WebScreenLog.Warnings = 0
+			resetWebLog()
 
 			if len(request.Base64) > 0 {
 				newWebURL, err := ThreadfinRestoreFromWeb(request.Base64)
@@ -701,7 +697,7 @@ func Web(w http.ResponseWriter, r *http.Request) {
 			file = requestFile + "index.html"
 		}
 
-		if System.ScanInProgress == 1 {
+		if scanInProgress() {
 			file = requestFile + "maintenance.html"
 		}
 		authenticationWebEnabled := Settings.AuthenticationWEB
@@ -886,11 +882,13 @@ func API(w http.ResponseWriter, r *http.Request) {
 			}
 	*/
 
+	systemMutex.Lock()
 	if Settings.HttpThreadfinDomain != "" {
 		setGlobalDomain(getBaseUrl(Settings.HttpThreadfinDomain, Settings.Port))
 	} else {
 		setGlobalDomain(r.Host)
 	}
+	systemMutex.Unlock()
 	var request APIRequestStruct
 	var response APIResponseStruct
 
@@ -979,9 +977,10 @@ func API(w http.ResponseWriter, r *http.Request) {
 
 		response.VersionThreadfin = System.Version
 		response.VersionAPI = System.APIVersion
-		response.StreamsActive = int64(len(Data.Streams.Active))
-		response.StreamsAll = int64(len(Data.Streams.All))
-		response.StreamsXepg = int64(Data.XEPG.XEPGCount)
+		activeCount, allCount := streamCounts()
+		response.StreamsActive = int64(activeCount)
+		response.StreamsAll = int64(allCount)
+		response.StreamsXepg = xepgCount()
 		response.EpgSource = Settings.EpgSource
 		response.URLDvr = System.Domain
 		response.URLM3U = System.ServerProtocol.M3U + "://" + System.Domain + "/m3u/threadfin.m3u"
@@ -1063,6 +1062,7 @@ func setDefaultResponseData(response ResponseStruct, data bool) (defaults Respon
 
 	// Total connections for all playlists
 	totalPlaylistCount := 0
+	settingsFilesMutex.RLock()
 	if len(Settings.Files.M3U) > 0 {
 		for _, value := range Settings.Files.M3U {
 
@@ -1086,6 +1086,8 @@ func setDefaultResponseData(response ResponseStruct, data bool) (defaults Respon
 		}
 	}
 
+	settingsFilesMutex.RUnlock()
+
 	// Folgende Daten immer an den Client übergeben
 	defaults.ClientInfo.ARCH = System.ARCH
 	defaults.ClientInfo.EpgSource = Settings.EpgSource
@@ -1093,16 +1095,18 @@ func setDefaultResponseData(response ResponseStruct, data bool) (defaults Respon
 	defaults.ClientInfo.M3U = System.Addresses.M3U
 	defaults.ClientInfo.XML = System.Addresses.XML
 	defaults.ClientInfo.OS = System.OS
-	defaults.ClientInfo.Streams = fmt.Sprintf("%d / %d", len(Data.Streams.Active), len(Data.Streams.All))
+	activeStreams, allStreams := streamCounts()
+	defaults.ClientInfo.Streams = fmt.Sprintf("%d / %d", activeStreams, allStreams)
 	defaults.ClientInfo.UUID = Settings.UUID
-	defaults.ClientInfo.Errors = WebScreenLog.Errors
-	defaults.ClientInfo.Warnings = WebScreenLog.Warnings
+	webLog := webLogSnapshot()
+	defaults.ClientInfo.Errors = webLog.Errors
+	defaults.ClientInfo.Warnings = webLog.Warnings
 	defaults.ClientInfo.ActiveClients = getActiveClientCount()
 	defaults.ClientInfo.ActivePlaylist = getActivePlaylistCount()
 	defaults.ClientInfo.TotalClients = Settings.Tuner
 	defaults.ClientInfo.TotalPlaylist = totalPlaylistCount
-	defaults.Notification = System.Notification
-	defaults.Log = WebScreenLog
+	defaults.Notification = notificationSnapshot()
+	defaults.Log = webLog
 
 	switch System.Branch {
 
@@ -1122,14 +1126,14 @@ func setDefaultResponseData(response ResponseStruct, data bool) (defaults Respon
 
 		if Settings.EpgSource == "XEPG" {
 
-			defaults.ClientInfo.XEPGCount = Data.XEPG.XEPGCount
+			defaults.ClientInfo.XEPGCount = xepgCount()
 
 			var XEPG = make(map[string]interface{})
 
-			if len(Data.Streams.Active) > 0 {
+			if activeStreams > 0 {
 
-				XEPG["epgMapping"] = Data.XEPG.Channels
-				XEPG["xmltvMap"] = Data.XMLTV.Mapping
+				XEPG["epgMapping"] = snapshotXEPGChannels()
+				XEPG["xmltvMap"] = snapshotXMLTVMapping()
 
 			} else {
 
@@ -1142,12 +1146,24 @@ func setDefaultResponseData(response ResponseStruct, data bool) (defaults Respon
 
 		}
 
+		// Copy with cloned provider maps: the response is
+		// marshaled outside any lock while refresh publishes
+		// new maps (C6).
+		settingsFilesMutex.RLock()
 		defaults.Settings = Settings
+		settingsFilesMutex.RUnlock()
+		defaults.Settings.Files.M3U = cloneProviderMap(defaults.Settings.Files.M3U)
+		defaults.Settings.Files.HDHR = cloneProviderMap(defaults.Settings.Files.HDHR)
+		defaults.Settings.Files.XMLTV = cloneProviderMap(defaults.Settings.Files.XMLTV)
+		defaults.Settings.Filter = jsonToMapInt64(mapToJSON(defaults.Settings.Filter))
+		defaults.Settings.Update = append([]string(nil), defaults.Settings.Update...)
 
+		dataMutex.RLock()
 		defaults.Data.Playlist.M3U.Groups.Text = Data.Playlist.M3U.Groups.Text
 		defaults.Data.Playlist.M3U.Groups.Value = Data.Playlist.M3U.Groups.Value
 		defaults.Data.StreamPreviewUI.Active = Data.StreamPreviewUI.Active
 		defaults.Data.StreamPreviewUI.Inactive = Data.StreamPreviewUI.Inactive
+		dataMutex.RUnlock()
 
 	}
 

@@ -25,9 +25,10 @@ func ShowSystemInfo() {
 	fmt.Println(fmt.Sprintf("GitHub:              %s/%s", System.GitHub.User, System.GitHub.Repo))
 	fmt.Println(fmt.Sprintf("Folder (config):     %s", System.Folder.Config))
 
-	fmt.Println(fmt.Sprintf("Streams:             %d / %d", len(Data.Streams.Active), len(Data.Streams.All)))
-	fmt.Println(fmt.Sprintf("Filter:              %d", len(Data.Filter)))
-	fmt.Println(fmt.Sprintf("XEPG Chanels:        %d", int(Data.XEPG.XEPGCount)))
+	activeStreams, allStreams := streamCounts()
+	fmt.Println(fmt.Sprintf("Streams:             %d / %d", activeStreams, allStreams))
+	fmt.Println(fmt.Sprintf("Filter:              %d", len(snapshotFilter())))
+	fmt.Println(fmt.Sprintf("XEPG Chanels:        %d", int(xepgCount())))
 
 	println()
 	fmt.Println(fmt.Sprintf("IPv4 Addresses:"))

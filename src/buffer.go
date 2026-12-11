@@ -298,10 +298,165 @@ func bufferingStream(playlistID string, streamingURL string, backupStream1 *Back
 	bufferingStreamAttempt(playlistID, streamingURL, backupStream1, backupStream2, backupStream3, channelName, w, r, 0)
 }
 
+// streamAdmission is the outcome of the atomic admission decision
+// (C7): playlist load-or-create, restream match, tuner check, ID
+// allocation and map insertion happen under one short Lock section,
+// so two simultaneous clients can no longer create competing Playlist
+// objects, pass the tuner check together, or overwrite each other's
+// stream entry. No I/O, ffmpeg or client write happens under Lock;
+// the handler continues outside the lock with these snapshots.
+type streamAdmission struct {
+	playlist    Playlist
+	stream      ThisStream
+	streamID    int
+	generation  uint64
+	newStream   bool
+	tunerFull   bool
+	clientCount int
+	streamCount int
+}
+
+// admitStream performs the admission decision atomically. template
+// carries the playlist metadata prepared outside the lock (folder,
+// buffer mode, tuner, provider parameters); it is only used when the
+// playlist does not exist yet.
+func admitStream(template Playlist, streamingURL string, backupStream1 *BackupStream, backupStream2 *BackupStream, backupStream3 *BackupStream, channelName string, clientIP string, userAgent string) streamAdmission {
+	Lock.Lock()
+	defer Lock.Unlock()
+
+	playlistID := template.PlaylistID
+	var playlist Playlist
+	if p, ok := BufferInformation.Load(playlistID); ok {
+		playlist = p.(Playlist)
+	} else {
+		playlist = template
+		playlist.Streams = make(map[int]ThisStream)
+		playlist.Clients = make(map[int]ThisClient)
+		BufferInformation.Store(playlistID, playlist)
+	}
+	if playlist.Streams == nil {
+		playlist.Streams = make(map[int]ThisStream)
+	}
+	if playlist.Clients == nil {
+		playlist.Clients = make(map[int]ThisClient)
+	}
+
+	// Restream: same URL already streaming on this playlist. The
+	// search, the Clients increment and the BufferClients increment
+	// are one atomic step; previously the search iterated the map
+	// outside Lock (concurrent map iteration/write is a fatal error)
+	// and the Clients increment was a stale-copy lost update.
+	for id, existing := range playlist.Streams {
+		if existing.URL != streamingURL {
+			continue
+		}
+		existing.BackupChannel1 = backupStream1
+		existing.BackupChannel2 = backupStream2
+		existing.BackupChannel3 = backupStream3
+		existing.ChannelName = channelName
+		playlist.Streams[id] = existing
+
+		client := playlist.Clients[id]
+		client.Connection++
+		playlist.Clients[id] = client
+
+		count := client.Connection
+		if c, ok := BufferClients.Load(playlistID + existing.MD5); ok {
+			clients := c.(ClientConnection)
+			clients.Connection++
+			BufferClients.Store(playlistID+existing.MD5, clients)
+			count = clients.Connection
+		} else {
+			BufferClients.Store(playlistID+existing.MD5, ClientConnection{Connection: client.Connection})
+		}
+		BufferInformation.Store(playlistID, playlist)
+
+		return streamAdmission{
+			playlist:    playlist,
+			stream:      existing,
+			streamID:    id,
+			generation:  existing.Generation,
+			newStream:   false,
+			clientCount: count,
+			streamCount: len(playlist.Streams),
+		}
+	}
+
+	// Tuner check and insertion under the same lock hold: a second
+	// simultaneous admission now sees this stream in the map and is
+	// refused or restreamed instead of overwriting it (C7).
+	if len(playlist.Streams) >= playlist.Tuner {
+		return streamAdmission{
+			playlist:    playlist,
+			tunerFull:   true,
+			streamCount: len(playlist.Streams),
+		}
+	}
+
+	streamID := createStreamID(playlist.Streams, clientIP, userAgent)
+	stream := ThisStream{
+		URL:            streamingURL,
+		ChannelName:    channelName,
+		Status:         false,
+		BackupChannel1: backupStream1,
+		BackupChannel2: backupStream2,
+		BackupChannel3: backupStream3,
+		MD5:            getMD5(streamingURL),
+		PlaylistID:     playlistID,
+		PlaylistName:   playlist.PlaylistName,
+		Generation:     nextStreamGeneration(),
+	}
+	stream.Folder = playlist.Folder + stream.MD5 + string(os.PathSeparator)
+
+	playlist.Streams[streamID] = stream
+	playlist.Clients[streamID] = ThisClient{Connection: 1}
+	// Seed BufferClients at admission, before any handler or ffmpeg
+	// goroutine can observe the stream without it (M12). Store, not
+	// LoadOrStore: a leftover entry for this MD5 can only belong to a
+	// dead incarnation whose stale handlers are generation-guarded.
+	BufferClients.Store(playlistID+stream.MD5, ClientConnection{Connection: 1})
+	BufferInformation.Store(playlistID, playlist)
+
+	return streamAdmission{
+		playlist:    playlist,
+		stream:      stream,
+		streamID:    streamID,
+		generation:  stream.Generation,
+		newStream:   true,
+		clientCount: 1,
+		streamCount: len(playlist.Streams),
+	}
+}
+
+// lookupStream snapshots a playlist/stream pair under Lock. Callers
+// must not iterate the returned playlist's maps outside the lock; the
+// scalar fields and the stream copy are safe to use.
+func lookupStream(playlistID string, streamID int) (playlist Playlist, stream ThisStream, playlistOK bool, streamOK bool) {
+	Lock.Lock()
+	defer Lock.Unlock()
+	p, ok := BufferInformation.Load(playlistID)
+	if !ok {
+		return Playlist{}, ThisStream{}, false, false
+	}
+	playlist = p.(Playlist)
+	stream, streamOK = playlist.Streams[streamID]
+	return playlist, stream, true, streamOK
+}
+
+// countStreams returns the live stream count of a playlist under Lock
+// (len(map) outside the lock races concurrent admission/kill writes).
+func countStreams(playlistID string) int {
+	Lock.Lock()
+	defer Lock.Unlock()
+	p, ok := BufferInformation.Load(playlistID)
+	if !ok {
+		return 0
+	}
+	return len(p.(Playlist).Streams)
+}
+
 // bufferingStreamAttempt is bufferingStream with a bounded retry when
-// the playlist entry appears/disappears under it (M8 guards): retrying
-// joins the existing playlist as a restream instead of refusing a
-// client that merely raced another client's first request.
+// the stream entry disappears before ffmpeg spawn (M8 guards).
 func bufferingStreamAttempt(playlistID string, streamingURL string, backupStream1 *BackupStream, backupStream2 *BackupStream, backupStream3 *BackupStream, channelName string, w http.ResponseWriter, r *http.Request, attempt int) {
 
 	retry := func() bool {
@@ -322,7 +477,6 @@ func bufferingStreamAttempt(playlistID string, streamingURL string, backupStream
 	time.Sleep(time.Duration(Settings.BufferTimeout) * time.Millisecond)
 
 	var playlist Playlist
-	var client ThisClient
 	var stream ThisStream
 	var streaming = false
 	var streamID int
@@ -335,261 +489,114 @@ func bufferingStreamAttempt(playlistID string, streamingURL string, backupStream
 	w.Header().Set("Connection", "close")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	// Check whether the playlist is already in use
-	Lock.Lock()
-	if p, ok := BufferInformation.Load(playlistID); !ok {
-		Lock.Unlock() // Unlock early if not found
-		var playlistType string
+	// Prepare playlist metadata outside Lock: Settings reads and the
+	// memfs folder check must not extend the admission section. The
+	// template is only used if admitStream creates the playlist.
+	var playlistType string
+	if len(playlistID) > 0 {
+		switch playlistID[0:1] {
+		case "M":
+			playlistType = "m3u"
+		case "H":
+			playlistType = "hdhr"
+		}
+	}
 
-		// Playlist is not yet in use, create default values for the playlist
-		playlist.Folder = System.Folder.Temp + playlistID + string(os.PathSeparator)
-		playlist.PlaylistID = playlistID
-		playlist.Streams = make(map[int]ThisStream)
-		playlist.Clients = make(map[int]ThisClient)
+	template := Playlist{
+		Folder:     System.Folder.Temp + playlistID + string(os.PathSeparator),
+		PlaylistID: playlistID,
+	}
 
-		err := checkVFSFolder(playlist.Folder, bufferVFS)
-		if err != nil {
+	if _, exists := BufferInformation.Load(playlistID); !exists {
+		if err := checkVFSFolder(template.Folder, bufferVFS); err != nil {
 			ShowError(err, 000)
 			httpStatusError(w, r, 404)
 			return
 		}
+	}
 
-		switch playlist.PlaylistID[0:1] {
-
-		case "M":
-			playlistType = "m3u"
-
-		case "H":
-			playlistType = "hdhr"
-
+	settingsFilesMutex.RLock()
+	playListInterface := Settings.Files.M3U[playlistID]
+	if playListInterface == nil {
+		playListInterface = Settings.Files.HDHR[playlistID]
+	}
+	if playListMap, ok := playListInterface.(map[string]interface{}); ok {
+		if buffer, ok := playListMap["buffer"].(string); ok {
+			template.Buffer = buffer
+		} else {
+			template.Buffer = "-"
 		}
+	}
+	settingsFilesMutex.RUnlock()
 
-		var playListBuffer string
-		systemMutex.Lock()
-		playListInterface := Settings.Files.M3U[playlistID]
-		if playListInterface == nil {
-			playListInterface = Settings.Files.HDHR[playlistID]
-		}
-		if playListMap, ok := playListInterface.(map[string]interface{}); ok {
-			if buffer, ok := playListMap["buffer"].(string); ok {
-				playListBuffer = buffer
-			} else {
-				playListBuffer = "-"
-			}
-		}
-		systemMutex.Unlock()
+	template.Tuner = getTuner(playlistID, playlistType)
 
-		playlist.Buffer = playListBuffer
+	template.PlaylistName = getProviderParameter(playlistID, playlistType, "name")
+	template.HttpProxyIP = getProviderParameter(playlistID, playlistType, "http_proxy.ip")
+	template.HttpProxyPort = getProviderParameter(playlistID, playlistType, "http_proxy.port")
+	template.HttpUserOrigin = getProviderParameter(playlistID, playlistType, "http_headers.origin")
+	template.HttpUserReferer = getProviderParameter(playlistID, playlistType, "http_headers.referer")
 
-		playlist.Tuner = getTuner(playlistID, playlistType)
+	admission := admitStream(template, streamingURL, backupStream1, backupStream2, backupStream3, channelName, getClientIP(r), r.UserAgent())
+	playlist = admission.playlist
+	stream = admission.stream
+	streamID = admission.streamID
+	streamGeneration = admission.generation
+	newStream = admission.newStream
 
-		playlist.PlaylistName = getProviderParameter(playlist.PlaylistID, playlistType, "name")
-
-		playlist.HttpProxyIP = getProviderParameter(playlist.PlaylistID, playlistType, "http_proxy.ip")
-		playlist.HttpProxyPort = getProviderParameter(playlist.PlaylistID, playlistType, "http_proxy.port")
-
-		playlist.HttpUserOrigin = getProviderParameter(playlist.PlaylistID, playlistType, "http_headers.origin")
-		playlist.HttpUserReferer = getProviderParameter(playlist.PlaylistID, playlistType, "http_headers.referer")
-
-		// Create default values for the stream
-		streamID = createStreamID(playlist.Streams, getClientIP(r), r.UserAgent())
-
-		client.Connection += 1
-
-		stream.URL = streamingURL
-		stream.BackupChannel1 = backupStream1
-		stream.BackupChannel2 = backupStream2
-		stream.BackupChannel3 = backupStream3
-		stream.ChannelName = channelName
-		stream.Status = false
-		// MD5/Folder/Generation are set before the entry becomes
-		// visible: a restream matching in between used to see
-		// MD5 == "" and desynchronize the client counters (M12/M14).
-		stream.MD5 = getMD5(streamingURL)
-		stream.Folder = playlist.Folder + stream.MD5 + string(os.PathSeparator)
-		stream.PlaylistID = playlistID
-		stream.PlaylistName = playlist.PlaylistName
-		stream.Generation = nextStreamGeneration()
-		streamGeneration = stream.Generation
-
-		playlist.Streams[streamID] = stream
-		playlist.Clients[streamID] = client
-
-		Lock.Lock()
-		if _, exists := BufferInformation.Load(playlistID); exists {
-			// Another client created this playlist while we were
-			// building ours. Overwriting it would orphan its streams
-			// and let our kill delete theirs (M8; full admission
-			// atomicity is C7, out of scope). Refuse and let the
-			// client retry against the existing playlist.
-			Lock.Unlock()
-			if !retry() {
-				httpStatusError(w, r, 503)
-			}
+	if admission.tunerFull {
+		// If there are backup URLs, use them. The backup recursion
+		// owns the response and runs outside any lock.
+		if backupStream1 != nil {
+			bufferingStream(backupStream1.PlaylistID, backupStream1.URL, nil, backupStream2, backupStream3, channelName, w, r)
+			return
+		} else if backupStream2 != nil && backupStream1 == nil {
+			bufferingStream(backupStream2.PlaylistID, backupStream2.URL, nil, nil, backupStream3, channelName, w, r)
+			return
+		} else if backupStream3 != nil && backupStream1 == nil && backupStream2 == nil {
+			bufferingStream(backupStream3.PlaylistID, backupStream3.URL, nil, nil, nil, channelName, w, r)
 			return
 		}
-		BufferInformation.Store(playlistID, playlist)
-		Lock.Unlock()
 
-	} else {
-		playlist = p.(Playlist)
-		Lock.Unlock()
+		showInfo(fmt.Sprintf("Streaming Status:Playlist: %s - No new connections available. Tuner = %d", playlist.PlaylistName, playlist.Tuner))
 
-		// Playlist is already used for streaming
-		// Check if the URL is already streaming from another client.
-		for id := range playlist.Streams {
+		if value, ok := webUI["html/video/stream-limit.ts"]; ok {
 
-			stream = playlist.Streams[id]
-			client = playlist.Clients[id]
+			content := GetHTMLString(value.(string))
 
-			stream.BackupChannel1 = backupStream1
-			stream.BackupChannel2 = backupStream2
-			stream.BackupChannel3 = backupStream3
-			stream.ChannelName = channelName
-			stream.Status = false
+			// Headers must be set before WriteHeader; the old
+			// code set them after (including a malformed
+			// "Content-Length:" name), so they never applied.
+			w.Header().Set("Content-Type", "video/mpeg")
+			w.WriteHeader(200)
 
-			if streamingURL == stream.URL {
-
-				streamID = id
-				streamGeneration = stream.Generation
-				newStream = false
-				client.Connection += 1
-
-				playlist.Clients[streamID] = client
-
-				Lock.Lock()
-				if _, ok := BufferInformation.Load(playlistID); !ok {
-					// Playlist was deleted under us: storing our
-					// copy back would resurrect it (M8).
-					Lock.Unlock()
-					if !retry() {
-						httpStatusError(w, r, 503)
-					}
+			for i := 1; i < 60; i++ {
+				select {
+				case <-r.Context().Done():
+					return
+				default:
+				}
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
+				if _, err := w.Write([]byte(content)); err != nil {
 					return
 				}
-				BufferInformation.Store(playlistID, playlist)
-
-				// Relative increment under Lock (M14). The old code
-				// wrote back an absolute value read before a
-				// concurrent departure, so the counter could end up
-				// above the real client count and never reach 0.
-				if c, ok := BufferClients.Load(playlistID + stream.MD5); ok {
-					var clients = c.(ClientConnection)
-					clients.Connection++
-					showInfo(fmt.Sprintf("Streaming Status:Channel: %s (Clients: %d)", stream.ChannelName, clients.Connection))
-					BufferClients.Store(playlistID+stream.MD5, clients)
-				} else {
-					// First handler has not stored BufferClients yet
-					// (M12): seed it with the Clients count, which
-					// already includes us. The first handler uses
-					// LoadOrStore, so it will not overwrite this.
-					BufferClients.LoadOrStore(playlistID+stream.MD5, ClientConnection{Connection: client.Connection})
-				}
-				Lock.Unlock()
-
-				debug = fmt.Sprintf("Restream Status:Playlist: %s - Channel: %s - Connections: %d", playlist.PlaylistName, stream.ChannelName, client.Connection)
-
-				showDebug(debug, 1)
-
-				break
+				time.Sleep(time.Duration(500) * time.Millisecond)
 			}
 
+			return
 		}
 
-		// New stream for an already active playlist
-		if newStream {
+		return
+	}
 
-			// Check if the playlist allows another stream (Tuner)
-			if len(playlist.Streams) >= playlist.Tuner {
-				// If there are backup URLs, use them
-				if backupStream1 != nil {
-					bufferingStream(backupStream1.PlaylistID, backupStream1.URL, nil, backupStream2, backupStream3, channelName, w, r)
-					// The backup recursion owned the response; falling
-					// through used to append the stream-limit video
-					// after it (mineurs buffer).
-					return
-				} else if backupStream2 != nil && backupStream1 == nil {
-					bufferingStream(backupStream2.PlaylistID, backupStream2.URL, nil, nil, backupStream3, channelName, w, r)
-					return
-				} else if backupStream3 != nil && backupStream1 == nil && backupStream2 == nil {
-					bufferingStream(backupStream3.PlaylistID, backupStream3.URL, nil, nil, nil, channelName, w, r)
-					return
-				}
-
-				showInfo(fmt.Sprintf("Streaming Status:Playlist: %s - No new connections available. Tuner = %d", playlist.PlaylistName, playlist.Tuner))
-
-				if value, ok := webUI["html/video/stream-limit.ts"]; ok {
-
-					content := GetHTMLString(value.(string))
-
-					// Headers must be set before WriteHeader; the old
-					// code set them after (including a malformed
-					// "Content-Length:" name), so they never applied.
-					w.Header().Set("Content-Type", "video/mpeg")
-					w.WriteHeader(200)
-
-					for i := 1; i < 60; i++ {
-						select {
-						case <-r.Context().Done():
-							return
-						default:
-						}
-						_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
-						if _, err := w.Write([]byte(content)); err != nil {
-							return
-						}
-						time.Sleep(time.Duration(500) * time.Millisecond)
-					}
-
-					return
-				}
-
-				return
-			}
-
-			// Playlist allows another stream (Tuner limit not yet reached)
-			// Create default values for the stream
-			stream = ThisStream{}
-			client = ThisClient{}
-
-			streamID = createStreamID(playlist.Streams, getClientIP(r), r.UserAgent())
-
-			client.Connection = 1
-			stream.URL = streamingURL
-			stream.ChannelName = channelName
-			stream.Status = false
-			stream.BackupChannel1 = backupStream1
-			stream.BackupChannel2 = backupStream2
-			stream.BackupChannel3 = backupStream3
-			// Same as first-playlist creation: identity fields before
-			// the entry is visible (M12/M14), generation for M13.
-			stream.MD5 = getMD5(streamingURL)
-			stream.Folder = playlist.Folder + stream.MD5 + string(os.PathSeparator)
-			stream.PlaylistID = playlistID
-			stream.PlaylistName = playlist.PlaylistName
-			stream.Generation = nextStreamGeneration()
-			streamGeneration = stream.Generation
-
-			playlist.Streams[streamID] = stream
-			playlist.Clients[streamID] = client
-
-			Lock.Lock()
-			if _, ok := BufferInformation.Load(playlistID); !ok {
-				Lock.Unlock()
-				if !retry() {
-					httpStatusError(w, r, 503)
-				}
-				return
-			}
-			BufferInformation.Store(playlistID, playlist)
-			Lock.Unlock()
-
-		}
-
+	if !newStream {
+		showInfo(fmt.Sprintf("Streaming Status:Channel: %s (Clients: %d)", stream.ChannelName, admission.clientCount))
+		debug = fmt.Sprintf("Restream Status:Playlist: %s - Channel: %s - Connections: %d", playlist.PlaylistName, stream.ChannelName, admission.clientCount)
+		showDebug(debug, 1)
 	}
 
 	// Check whether the stream is already being played by another client
-	if !playlist.Streams[streamID].Status && newStream {
+	if newStream {
 
 		switch playlist.Buffer {
 		case "ffmpeg", "vlc":
@@ -603,9 +610,10 @@ func bufferingStreamAttempt(playlistID string, streamingURL string, backupStream
 		}
 
 		// Verify under Lock that our incarnation is still the stored
-		// entry before mutating or spawning anything: if it was
-		// deleted under us, re-inserting it would resurrect a ghost
-		// with generation 0 that no handler owns (M8/M13).
+		// entry before spawning anything: if it was deleted under
+		// us, spawning ffmpeg for it would resurrect a ghost
+		// (M8/M13). The spawn itself is a goroutine start, no I/O
+		// under the lock.
 		Lock.Lock()
 		stored, ok := BufferInformation.Load(playlistID)
 		if !ok {
@@ -624,28 +632,12 @@ func bufferingStreamAttempt(playlistID string, streamingURL string, backupStream
 			}
 			return
 		}
-
 		stream = current
-		stream.MD5 = getMD5(streamingURL)
-		stream.Folder = playlist.Folder + stream.MD5 + string(os.PathSeparator)
-		stream.PlaylistID = playlistID
-		stream.PlaylistName = playlist.PlaylistName
-		stream.BackupChannel1 = backupStream1
-		stream.BackupChannel2 = backupStream2
-		stream.BackupChannel3 = backupStream3
-		playlist.Streams[streamID] = stream
-		BufferInformation.Store(playlistID, playlist)
-
-		// BufferClients must exist before thirdPartyBuffer runs
-		// (M12): a fast ffmpeg failure used to see it absent, delete
-		// the stream, and leave this handler spinning on an orphaned
-		// counter. LoadOrStore preserves a count a restream already
-		// seeded.
-		BufferClients.LoadOrStore(playlistID+stream.MD5, ClientConnection{Connection: 1})
+		streamCount := len(playlist.Streams)
 		go thirdPartyBuffer(streamID, playlistID, false, 0)
 		Lock.Unlock()
 
-		showInfo(fmt.Sprintf("Streaming Status 1:Playlist: %s - Tuner: %d / %d", playlist.PlaylistName, len(playlist.Streams), playlist.Tuner))
+		showInfo(fmt.Sprintf("Streaming Status 1:Playlist: %s - Tuner: %d / %d", playlist.PlaylistName, streamCount, playlist.Tuner))
 
 	}
 
@@ -653,11 +645,14 @@ func bufferingStreamAttempt(playlistID string, streamingURL string, backupStream
 
 	for { //Loop 1: Wait until the first segment has been downloaded through the buffer
 
-		if p, ok := BufferInformation.Load(playlistID); ok {
+		// Snapshot under Lock (C6): reading playlist.Streams here
+		// raced concurrent admission/kill map writes, a fatal
+		// concurrent-map error in the worst case.
+		if playlistSnapshot, streamSnapshot, playlistOK, streamOK := lookupStream(playlistID, streamID); playlistOK {
 
-			var playlist = p.(Playlist)
+			var playlist = playlistSnapshot
 
-			if stream, ok := playlist.Streams[streamID]; ok {
+			if stream, ok := streamSnapshot, streamOK; ok {
 
 				if !generationMatches(stream, streamGeneration) {
 					// Our incarnation is gone and the ID was reused;
@@ -691,7 +686,7 @@ func bufferingStreamAttempt(playlistID string, streamingURL string, backupStream
 						// timeout entirely and Loop 1 could wait
 						// forever (M9). Four attempts at the 20 s
 						// ffmpeg startup timeout fit under the cap.
-						noBackup := playlist.Streams[streamID].BackupChannel1 == nil && playlist.Streams[streamID].BackupChannel2 == nil && playlist.Streams[streamID].BackupChannel3 == nil
+						noBackup := stream.BackupChannel1 == nil && stream.BackupChannel2 == nil && stream.BackupChannel3 == nil
 						if clients.Error != nil || (timeOut > 200 && noBackup) || timeOut > 1200 {
 							killClientConnectionGen(streamID, playlistID, false, streamGeneration)
 							return
@@ -719,10 +714,8 @@ func bufferingStreamAttempt(playlistID string, streamingURL string, backupStream
 					// new generation), stop touching the shared
 					// segment folder: sending or deleting its files
 					// would corrupt the new stream (M13).
-					if p, ok := BufferInformation.Load(playlistID); ok {
-						if current, ok := p.(Playlist).Streams[streamID]; ok && !generationMatches(current, streamGeneration) {
-							return
-						}
+					if _, current, _, streamOK := lookupStream(playlistID, streamID); streamOK && !generationMatches(current, streamGeneration) {
+						return
 					}
 
 					// Monitor HTTP client connection
@@ -853,7 +846,7 @@ func bufferingStreamAttempt(playlistID string, streamingURL string, backupStream
 				// Stream not found
 				showDebug("Streaming Status:Stream not found. Killing Connection", 3)
 				killClientConnectionGen(streamID, playlistID, false, streamGeneration)
-				showInfo(fmt.Sprintf("Streaming Status:Playlist: %s - Tuner: %d / %d", playlist.PlaylistName, len(playlist.Streams), playlist.Tuner))
+				showInfo(fmt.Sprintf("Streaming Status:Playlist: %s - Tuner: %d / %d", playlist.PlaylistName, countStreams(playlistID), playlist.Tuner))
 				return
 
 			}
@@ -1446,19 +1439,20 @@ func validateStreamURL(raw string) error {
 // Buffer with FFMPEG
 func thirdPartyBuffer(streamID int, playlistID string, useBackup bool, backupNumber int) {
 
-	p, ok := BufferInformation.Load(playlistID)
-	if !ok {
+	// Snapshot under Lock (C6): the Streams map read raced
+	// concurrent admission/kill writes.
+	playlist, stream, playlistOK, streamOK := lookupStream(playlistID, streamID)
+	if !playlistOK {
 		return
 	}
 
-	var playlist = p.(Playlist)
 	var debug, path, options, bufferType string
 	var tmpSegment = 1
 	var bufferSize = Settings.BufferSize * 1024
 	if bufferSize <= 0 {
 		bufferSize = 1024 * 1024
 	}
-	stream, ok := playlist.Streams[streamID]
+	ok := streamOK
 	if !ok || stream.MD5 == "" || !safeBufferFolder(stream.Folder) {
 		// The stream entry is gone (or was never fully created).
 		// The old code continued with a zero stream: tmpFolder == ""
@@ -1538,17 +1532,27 @@ func thirdPartyBuffer(streamID int, playlistID string, useBackup bool, backupNum
 		// No backup will start: publish the error so Loop 1/Loop 2
 		// release the client and the tuner slot (M9). Guard on the
 		// generation so a stale ffmpeg cannot error-out a newer
-		// incarnation reusing the ID/MD5 (M13).
+		// incarnation reusing the ID/MD5 (M13). The generation
+		// check and the BufferClients read-modify-write run under
+		// Lock (C6): outside it they raced killClientConnection's
+		// decrement, losing either the error or the decrement.
+		// clientConnection (which takes Lock itself) runs after
+		// the unlock.
+		Lock.Lock()
 		if p, ok := BufferInformation.Load(playlistID); ok {
 			if current, ok := p.(Playlist).Streams[streamID]; ok && !generationMatches(current, stream.Generation) {
+				Lock.Unlock()
 				return
 			}
 		}
-		if c, ok := BufferClients.Load(playlistID + stream.MD5); ok {
+		c, hasClients := BufferClients.Load(playlistID + stream.MD5)
+		if hasClients {
 			var clients = c.(ClientConnection)
 			clients.Error = err
 			BufferClients.Store(playlistID+stream.MD5, clients)
-		} else {
+		}
+		Lock.Unlock()
+		if !hasClients {
 			// Nobody is waiting anymore: clean up entry and folder
 			// instead of leaking them (M9/M15).
 			clientConnection(stream)
@@ -1953,7 +1957,7 @@ func thirdPartyBuffer(streamID int, playlistID string, useBackup bool, backupNum
 func getTuner(id, playlistType string) (tuner int) {
 
 	var playListBuffer string
-	systemMutex.Lock()
+	settingsFilesMutex.RLock()
 	playListInterface := Settings.Files.M3U[id]
 	if playListInterface == nil {
 		playListInterface = Settings.Files.HDHR[id]
@@ -1965,7 +1969,7 @@ func getTuner(id, playlistType string) (tuner int) {
 			playListBuffer = "-"
 		}
 	}
-	systemMutex.Unlock()
+	settingsFilesMutex.RUnlock()
 
 	switch playListBuffer {
 

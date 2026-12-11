@@ -16,6 +16,16 @@ import (
 // fileType: Welcher Dateityp soll aktualisiert werden (m3u, hdhr, xml) | fileID: Update einer bestimmten Datei (Provider ID)
 func getProviderData(fileType, fileID string) (err error) {
 
+	// One download run per file type (C6): maintenance and a UI
+	// update previously downloaded the same provider files
+	// concurrently and mutated the same counter maps.
+	releaseClaim, claimed := claimProviderDownload(fileType)
+	if !claimed {
+		showInfo("Update:" + fileType + " download already in progress, skipping")
+		return nil
+	}
+	defer releaseClaim()
+
 	var fileExtension, serverFileName string
 	var body = make([]byte, 0)
 	var newProvider = false
@@ -174,18 +184,19 @@ func getProviderData(fileType, fileID string) (err error) {
 	switch fileType {
 
 	case "m3u":
-		dataMap = Settings.Files.M3U
 		fileExtension = ".m3u"
 
 	case "hdhr":
-		dataMap = Settings.Files.HDHR
 		fileExtension = ".json"
 
 	case "xmltv":
-		dataMap = Settings.Files.XMLTV
 		fileExtension = ".xml"
 
 	}
+
+	// Mutate a clone during the downloads, publish per provider
+	// below: stream admission reads the live entries meanwhile.
+	dataMap = cloneProviderMap(getSettingsFiles(fileType))
 
 	var providerErrs []error
 
@@ -319,17 +330,14 @@ func getProviderData(fileType, fileID string) (err error) {
 
 		}
 
+		setSettingsFiles(fileType, dataMap)
+
 		switch fileType {
 
-		case "m3u":
-			Settings.Files.M3U = dataMap
-
-		case "hdhr":
-			Settings.Files.HDHR = dataMap
-
 		case "xmltv":
-			Settings.Files.XMLTV = dataMap
+			xmltvCacheMutex.Lock()
 			delete(Data.Cache.XMLTV, System.Folder.Data+dataID+fileExtension)
+			xmltvCacheMutex.Unlock()
 
 		}
 

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"crypto/hmac"
 	"crypto/rand"
@@ -30,6 +31,18 @@ var data = make(map[string]interface{})
 var tokens = make(map[string]interface{})
 
 var initAuthentication = false
+
+// mu guards every package global above (data, tokens, database,
+// tokenValidity, initAuthentication). The package previously had no
+// lock at all (C6): concurrent logins inserted into tokens while
+// other goroutines iterated or marshaled data, which is a fatal
+// concurrent-map error. Rules: mutations and deep-copy snapshots
+// happen under mu; JSON marshaling and file writes happen outside
+// it; maps crossing the package boundary in either direction are
+// deep-copied so callers can never alias the live state. The only
+// lock nesting in the program is systemMutex -> mu (webserver auth
+// block); this package never calls back into src, so no inversion.
+var mu sync.Mutex
 
 // Cookie : cookie
 type Cookie struct {
@@ -127,57 +140,68 @@ func main() {
 
 // Init : databasePath = Path to authentication.json
 func Init(databasePath string, validity int) (err error) {
-	database = filepath.Dir(databasePath) + string(os.PathSeparator) + databaseFile
+	path := filepath.Dir(databasePath) + string(os.PathSeparator) + databaseFile
 
 	// Check if the database already exists
-	if _, err = os.Stat(database); os.IsNotExist(err) {
+	if _, err = os.Stat(path); os.IsNotExist(err) {
 		// Create an empty database
 		var defaults = make(map[string]interface{})
 		defaults["dbVersion"] = "1.0"
 		defaults["hash"] = "sha256"
 		defaults["users"] = make(map[string]interface{})
 
-		if saveDatabase(defaults) != nil {
+		if err = writeSnapshot(path, defaults); err != nil {
 			return
 		}
 	}
 
-	// Loading the database
-	err = loadDatabase()
+	// Loading the database into a local map, then swapping it in
+	// under the lock: unmarshaling into the live map reused it and
+	// kept entries absent from the file.
+	loaded, err := loadDatabase(path)
+	if err != nil {
+		return
+	}
 
-	// Set Token Validity
+	mu.Lock()
+	database = path
+	data = loaded
 	tokenValidity = validity
 	initAuthentication = true
-	return
+	mu.Unlock()
+	return nil
 }
 
 // CreateDefaultUser = created efault user
 func CreateDefaultUser(username, password string) (err error) {
+	var defaults = defaultsForNewUser(username, password)
 
-	err = checkInit()
-	if err != nil {
+	mu.Lock()
+	if err = checkInitLocked(); err != nil {
+		mu.Unlock()
 		return
 	}
-
-	var users = data["users"].(map[string]interface{})
-	// Check if the default user exists
+	users := usersLocked()
 	if len(users) > 0 {
+		mu.Unlock()
 		err = createError(001)
 		return
 	}
-
-	var defaults = defaultsForNewUser(username, password)
 	users[defaults["_id"].(string)] = defaults
-	saveDatabase(data)
+	path, snapshot := snapshotLocked()
+	mu.Unlock()
 
-	return
+	_ = writeSnapshot(path, snapshot)
+	return nil
 }
 
 // CreateNewUser : create new user
 func CreateNewUser(username, password string) (userID string, err error) {
+	var defaults = defaultsForNewUser(username, password)
 
-	err = checkInit()
-	if err != nil {
+	mu.Lock()
+	if err = checkInitLocked(); err != nil {
+		mu.Unlock()
 		return
 	}
 
@@ -192,28 +216,30 @@ func CreateNewUser(username, password string) (userID string, err error) {
 		return
 	}
 
-	var users = data["users"].(map[string]interface{})
+	users := usersLocked()
 	for _, userData := range users {
 		err = checkIfTheUserAlreadyExists(username, userData.(map[string]interface{}))
 		if err != nil {
+			mu.Unlock()
 			return
 		}
 	}
 
-	var defaults = defaultsForNewUser(username, password)
 	userID = defaults["_id"].(string)
 	users[userID] = defaults
+	path, snapshot := snapshotLocked()
+	mu.Unlock()
 
-	saveDatabase(data)
-
-	return
+	_ = writeSnapshot(path, snapshot)
+	return userID, nil
 }
 
 // UserAuthentication : user authentication
 func UserAuthentication(username, password string) (token string, err error) {
+	mu.Lock()
+	defer mu.Unlock()
 
-	err = checkInit()
-	if err != nil {
+	if err = checkInitLocked(); err != nil {
 		return
 	}
 
@@ -233,11 +259,14 @@ func UserAuthentication(username, password string) (token string, err error) {
 		return
 	}
 
-	var users = data["users"].(map[string]interface{})
-	for id, loginData := range users {
+	// The scan and the token insert are one critical section: two
+	// simultaneous logins previously raced insert-vs-insert in the
+	// tokens map. HMAC checks over a handful of users are
+	// microseconds; no I/O happens under the lock.
+	for id, loginData := range usersLocked() {
 		err = login(username, password, loginData.(map[string]interface{}))
 		if err == nil {
-			token = setToken(id, "-")
+			token = setTokenLocked(id, "-")
 			return
 		}
 	}
@@ -247,9 +276,10 @@ func UserAuthentication(username, password string) (token string, err error) {
 
 // CheckTheValidityOfTheToken : check token
 func CheckTheValidityOfTheToken(token string) (newToken string, err error) {
+	mu.Lock()
+	defer mu.Unlock()
 
-	err = checkInit()
-	if err != nil {
+	if err = checkInitLocked(); err != nil {
 		return
 	}
 
@@ -263,7 +293,10 @@ func CheckTheValidityOfTheToken(token string) (newToken string, err error) {
 			return
 		}
 
-		newToken = setToken(userID, token)
+		// Check and rotation are atomic: a second concurrent
+		// rotation of the same token now fails instead of minting
+		// a second valid session.
+		newToken = setTokenLocked(userID, token)
 
 		err = nil
 
@@ -276,9 +309,10 @@ func CheckTheValidityOfTheToken(token string) (newToken string, err error) {
 
 // GetUserID : get user ID
 func GetUserID(token string) (userID string, err error) {
+	mu.Lock()
+	defer mu.Unlock()
 
-	err = checkInit()
-	if err != nil {
+	if err = checkInitLocked(); err != nil {
 		return
 	}
 
@@ -300,41 +334,48 @@ func GetUserID(token string) (userID string, err error) {
 
 // WriteUserData : save user date
 func WriteUserData(userID string, userData map[string]interface{}) (err error) {
+	// Copy on the way in: storing the caller's map by reference let
+	// later caller mutations (and marshals) race the live state.
+	copied := deepCopyMap(userData)
 
-	err = checkInit()
-	if err != nil {
+	mu.Lock()
+	if err = checkInitLocked(); err != nil {
+		mu.Unlock()
 		return
 	}
 
 	err = createError(030)
 
-	if v, ok := data["users"].(map[string]interface{})[userID].(map[string]interface{}); ok {
-
-		v["data"] = userData
-		err = saveDatabase(data)
-
-	} else {
+	if v, ok := usersLocked()[userID].(map[string]interface{}); ok {
+		v["data"] = copied
+		path, snapshot := snapshotLocked()
+		mu.Unlock()
+		err = writeSnapshot(path, snapshot)
 		return
 	}
-
+	mu.Unlock()
 	return
 }
 
 // ReadUserData : load user date
 func ReadUserData(userID string) (userData map[string]interface{}, err error) {
+	mu.Lock()
+	defer mu.Unlock()
 
-	err = checkInit()
-	if err != nil {
+	if err = checkInitLocked(); err != nil {
 		return
 	}
 
 	err = createError(031)
 
-	if v, ok := data["users"].(map[string]interface{})[userID].(map[string]interface{}); ok {
-		userData = v["data"].(map[string]interface{})
-		err = nil
-
-		return
+	if v, ok := usersLocked()[userID].(map[string]interface{}); ok {
+		if stored, ok := v["data"].(map[string]interface{}); ok {
+			// Copy on the way out: callers mutate and marshal the
+			// result outside any lock.
+			userData = deepCopyMap(stored)
+			err = nil
+			return
+		}
 	}
 
 	return
@@ -342,57 +383,74 @@ func ReadUserData(userID string) (userData map[string]interface{}, err error) {
 
 // RemoveUser : remove user
 func RemoveUser(userID string) (err error) {
-
-	err = checkInit()
-	if err != nil {
+	mu.Lock()
+	if err = checkInitLocked(); err != nil {
+		mu.Unlock()
 		return
 	}
 
 	err = createError(032)
 
-	if _, ok := data["users"].(map[string]interface{})[userID]; ok {
-
-		delete(data["users"].(map[string]interface{}), userID)
-		err = saveDatabase(data)
-
+	users := usersLocked()
+	if _, ok := users[userID]; ok {
+		delete(users, userID)
+		path, snapshot := snapshotLocked()
+		mu.Unlock()
+		err = writeSnapshot(path, snapshot)
 		return
 	}
-
+	mu.Unlock()
 	return
 }
 
 // SetDefaultUserData : set default user data
 func SetDefaultUserData(defaults map[string]interface{}) (err error) {
+	copiedDefaults := deepCopyMap(defaults)
 
-	allUserData, err := GetAllUserData()
+	// One critical section for all users and a single persist,
+	// instead of GetAllUserData + WriteUserData in a loop (which
+	// mutated the live maps through the returned reference and
+	// saved once per user).
+	mu.Lock()
+	if err = checkInitLocked(); err != nil {
+		mu.Unlock()
+		return
+	}
 
-	for _, d := range allUserData {
-		var data = d.(map[string]interface{})["data"].(map[string]interface{})
-		var userID = d.(map[string]interface{})["_id"].(string)
-
-		for k, v := range defaults {
-			if _, ok := data[k]; ok {
-				// Key exist
-			} else {
-				data[k] = v
+	for _, d := range usersLocked() {
+		user, ok := d.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		userData, ok := user["data"].(map[string]interface{})
+		if !ok {
+			userData = make(map[string]interface{})
+			user["data"] = userData
+		}
+		for k, v := range copiedDefaults {
+			if _, ok := userData[k]; !ok {
+				userData[k] = deepCopyValue(v)
 			}
 		}
-		err = WriteUserData(userID, data)
 	}
+	path, snapshot := snapshotLocked()
+	mu.Unlock()
+
+	err = writeSnapshot(path, snapshot)
 	return
 }
 
 // ChangeCredentials : change credentials
 func ChangeCredentials(userID, username, password string) (err error) {
-	err = checkInit()
-	if err != nil {
+	mu.Lock()
+	if err = checkInitLocked(); err != nil {
+		mu.Unlock()
 		return
 	}
 
 	err = createError(032)
 
-	if userData, ok := data["users"].(map[string]interface{})[userID]; ok {
-		//var userData = tmp.(map[string]interface{})
+	if userData, ok := usersLocked()[userID]; ok {
 		var salt = userData.(map[string]interface{})["_salt"].(string)
 
 		if len(username) > 0 {
@@ -403,17 +461,20 @@ func ChangeCredentials(userID, username, password string) (err error) {
 			userData.(map[string]interface{})["_password"] = SHA256(password, salt)
 		}
 
-		err = saveDatabase(data)
+		path, snapshot := snapshotLocked()
+		mu.Unlock()
+		err = writeSnapshot(path, snapshot)
+		return
 	}
-
+	mu.Unlock()
 	return
 }
 
 // GetAllUserData : get all user data
 func GetAllUserData() (allUserData map[string]interface{}, err error) {
-
-	err = checkInit()
-	if err != nil {
+	mu.Lock()
+	if err = checkInitLocked(); err != nil {
+		mu.Unlock()
 		return
 	}
 
@@ -422,12 +483,19 @@ func GetAllUserData() (allUserData map[string]interface{}, err error) {
 		defaults["dbVersion"] = "1.0"
 		defaults["hash"] = "sha256"
 		defaults["users"] = make(map[string]interface{})
-		saveDatabase(defaults)
 		data = defaults
+		path, snapshot := snapshotLocked()
+		allUserData = deepCopyMap(usersLocked())
+		mu.Unlock()
+		_ = writeSnapshot(path, snapshot)
+		return allUserData, nil
 	}
 
-	allUserData = data["users"].(map[string]interface{})
-	return
+	// Deep copy: the caller marshals this outside any lock while
+	// other goroutines write users (fatal concurrent-map error).
+	allUserData = deepCopyMap(usersLocked())
+	mu.Unlock()
+	return allUserData, nil
 }
 
 // CheckTheValidityOfTheTokenFromHTTPHeader : get token from HTTP header
@@ -448,7 +516,8 @@ func CheckTheValidityOfTheTokenFromHTTPHeader(w http.ResponseWriter, r *http.Req
 
 // Framework tools
 
-func checkInit() (err error) {
+// checkInitLocked reports whether Init has run. Caller holds mu.
+func checkInitLocked() (err error) {
 	if initAuthentication == false {
 		err = createError(000)
 	}
@@ -456,34 +525,78 @@ func checkInit() (err error) {
 	return
 }
 
-func saveDatabase(tmpMap interface{}) (err error) {
+// usersLocked returns the live users map, creating it if the loaded
+// database did not carry one. Caller holds mu and must not let the
+// map escape.
+func usersLocked() map[string]interface{} {
+	users, ok := data["users"].(map[string]interface{})
+	if !ok {
+		users = make(map[string]interface{})
+		data["users"] = users
+	}
+	return users
+}
 
-	jsonString, err := json.MarshalIndent(tmpMap, "", "  ")
+// snapshotLocked deep-copies the database state for persistence
+// outside the lock. Caller holds mu.
+func snapshotLocked() (string, map[string]interface{}) {
+	return database, deepCopyMap(data)
+}
 
+// writeSnapshot marshals and writes a database snapshot. It runs
+// outside mu: holding the lock during file I/O would stall every
+// login behind a disk write. Two concurrent persists can land out
+// of order on disk (the RAM state stays correct and the next save
+// rewrites it); that pre-existing persistence risk is unchanged.
+func writeSnapshot(path string, snapshot map[string]interface{}) (err error) {
+	jsonString, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return
 	}
 
-	err = os.WriteFile(database, []byte(jsonString), 0600)
-	if err != nil {
-		return
-	}
-
+	err = os.WriteFile(path, []byte(jsonString), 0600)
 	return
 }
 
-func loadDatabase() (err error) {
-	jsonString, err := os.ReadFile(database)
+func loadDatabase(path string) (loaded map[string]interface{}, err error) {
+	jsonString, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
 
-	err = json.Unmarshal([]byte(jsonString), &data)
+	loaded = make(map[string]interface{})
+	err = json.Unmarshal([]byte(jsonString), &loaded)
 	if err != nil {
-		return
+		return nil, err
 	}
 
-	return
+	return loaded, nil
+}
+
+func deepCopyMap(in map[string]interface{}) map[string]interface{} {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]interface{}, len(in))
+	for key, value := range in {
+		out[key] = deepCopyValue(value)
+	}
+	return out
+}
+
+func deepCopyValue(value interface{}) interface{} {
+	switch v := value.(type) {
+	case map[string]interface{}:
+		return deepCopyMap(v)
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, element := range v {
+			out[i] = deepCopyValue(element)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // SHA256 : password + salt = sha256 string
@@ -556,7 +669,8 @@ func defaultsForNewUser(username, password string) map[string]interface{} {
 	return defaults
 }
 
-func setToken(id, oldToken string) (newToken string) {
+// setTokenLocked rotates/inserts a token. Caller holds mu.
+func setTokenLocked(id, oldToken string) (newToken string) {
 	delete(tokens, oldToken)
 
 loopToken:
@@ -584,7 +698,10 @@ func mapToJSON(tmpMap interface{}) string {
 
 // SetCookieToken : set cookie
 func SetCookieToken(w http.ResponseWriter, token string) http.ResponseWriter {
-	expiration := time.Now().Add(time.Minute * time.Duration(tokenValidity))
+	mu.Lock()
+	validity := tokenValidity
+	mu.Unlock()
+	expiration := time.Now().Add(time.Minute * time.Duration(validity))
 	cookie := http.Cookie{Name: "Token", Value: token, Expires: expiration}
 	http.SetCookie(w, &cookie)
 	return w

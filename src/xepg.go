@@ -126,7 +126,7 @@ func shouldApplyDummyPPV(channel XEPGChannelStruct, live bool, programCount int)
 // The cache is only built by buildXEPG; generating a guide before that
 // (or after a failed cache init) must not panic on a nil cache.
 func imageURL(src string) string {
-	imgc := Data.Cache.Images
+	imgc := imagesCache()
 	if imgc == nil || imgc.Image.GetURL == nil {
 		return src
 	}
@@ -136,8 +136,11 @@ func imageURL(src string) string {
 // decodeFilters converts the settings filter map to structs once, instead
 // of re-marshalling it for every channel and every programme.
 func decodeFilters() []FilterStruct {
-	filters := make([]FilterStruct, 0, len(Settings.Filter))
-	for _, filter := range Settings.Filter {
+	settingsFilesMutex.RLock()
+	filterSettings := Settings.Filter
+	settingsFilesMutex.RUnlock()
+	filters := make([]FilterStruct, 0, len(filterSettings))
+	for _, filter := range filterSettings {
 		filterJSON, _ := json.Marshal(filter)
 		f := FilterStruct{}
 		if err := json.Unmarshal(filterJSON, &f); err == nil {
@@ -476,20 +479,19 @@ func buildXEPG(background bool) {
 		xepgMutex.Unlock()
 	}()
 
-	if System.ScanInProgress == 1 {
+	if !claimXEPGBuild() {
 		return
 	}
-
-	System.ScanInProgress = 1
 	// Enter maintenance during core steps
 
 	// Clear streaming URL cache
-	Data.Cache.StreamingURLS = make(map[string]StreamInfo)
-	saveMapToJSONFile(System.File.URLS, Data.Cache.StreamingURLS)
+	saveMapToJSONFile(System.File.URLS, resetStreamingURLS())
 
 	var err error
 
-	Data.Cache.Images, err = imgcache.New(System.Folder.ImagesCache, fmt.Sprintf("%s://%s/images/", System.ServerProtocol.WEB, System.Domain), Settings.CacheImages)
+	var newImagesCache *imgcache.Cache
+	newImagesCache, err = imgcache.New(System.Folder.ImagesCache, fmt.Sprintf("%s://%s/images/", System.ServerProtocol.WEB, System.Domain), Settings.CacheImages)
+	setImagesCache(newImagesCache)
 	if err != nil {
 		ShowError(err, 0)
 	}
@@ -511,16 +513,16 @@ func buildXEPG(background bool) {
 
 				showInfo("XEPG:" + fmt.Sprintf("Ready to use"))
 
-				if Settings.CacheImages && Data.Cache.Images != nil && claimImageCaching() {
+				if imgc := imagesCache(); Settings.CacheImages && imgc != nil && claimImageCaching() {
 
 					go func() {
 
 						defer releaseImageCaching()
 
-						showInfo(fmt.Sprintf("Image Caching:Images are cached (%d)", len(Data.Cache.Images.Queue)))
+						showInfo(fmt.Sprintf("Image Caching:Images are cached (%d)", len(imgc.Queue)))
 
-						Data.Cache.Images.Image.Caching()
-						Data.Cache.Images.Image.Remove()
+						imgc.Image.Caching()
+						imgc.Image.Remove()
 						showInfo("Image Caching:Done")
 
 						createXMLTVFile()
@@ -531,12 +533,10 @@ func buildXEPG(background bool) {
 				}
 
 				// Core work is done; exit maintenance
-				systemMutex.Lock()
-				System.ScanInProgress = 0
-				systemMutex.Unlock()
+				releaseXEPGBuild()
 
 				// Cache löschen
-				Data.Cache.XMLTV = make(map[string]XMLTV)
+				resetXMLTVCache()
 				runtime.GC()
 
 			}()
@@ -551,20 +551,20 @@ func buildXEPG(background bool) {
 			createM3UFile()
 
 			// Exit maintenance before long file generation to keep UI responsive
-			System.ScanInProgress = 0
+			releaseXEPGBuild()
 
 			go func() {
 
-				if Settings.CacheImages && Data.Cache.Images != nil && claimImageCaching() {
+				if imgc := imagesCache(); Settings.CacheImages && imgc != nil && claimImageCaching() {
 
 					go func() {
 
 						defer releaseImageCaching()
 
-						showInfo(fmt.Sprintf("Image Caching:Images are cached (%d)", len(Data.Cache.Images.Queue)))
+						showInfo(fmt.Sprintf("Image Caching:Images are cached (%d)", len(imgc.Queue)))
 
-						Data.Cache.Images.Image.Caching()
-						Data.Cache.Images.Image.Remove()
+						imgc.Image.Caching()
+						imgc.Image.Remove()
 						showInfo("Image Caching:Done")
 
 						createXMLTVFile()
@@ -577,7 +577,7 @@ func buildXEPG(background bool) {
 				showInfo("XEPG:" + fmt.Sprintf("Ready to use"))
 
 				// Cache löschen
-				Data.Cache.XMLTV = make(map[string]XMLTV)
+				resetXMLTVCache()
 				runtime.GC()
 
 			}()
@@ -587,7 +587,7 @@ func buildXEPG(background bool) {
 	} else {
 
 		getLineup()
-		System.ScanInProgress = 0
+		releaseXEPGBuild()
 
 	}
 
@@ -596,11 +596,9 @@ func buildXEPG(background bool) {
 // Update XEPG data
 func updateXEPG(background bool) {
 
-	if System.ScanInProgress == 1 {
+	if !claimXEPGBuild() {
 		return
 	}
-
-	System.ScanInProgress = 1
 
 	if Settings.EpgSource == "XEPG" {
 
@@ -613,7 +611,7 @@ func updateXEPG(background bool) {
 			cleanupXEPG()
 
 			// Exit maintenance before long file generation to keep UI responsive
-			System.ScanInProgress = 0
+			releaseXEPGBuild()
 
 			go func() {
 
@@ -624,27 +622,27 @@ func updateXEPG(background bool) {
 			}()
 
 		case true:
-			System.ScanInProgress = 0
+			releaseXEPGBuild()
 
 		}
 
 	} else {
 
-		System.ScanInProgress = 0
+		releaseXEPGBuild()
 
 	}
 
 	// Cache löschen
-	Data.Cache.XMLTV = make(map[string]XMLTV)
+	resetXMLTVCache()
 
 	return
 }
 
 // Mapping Menü für die XMLTV Dateien erstellen
 func createXEPGMapping() {
-	Data.XMLTV.Files = getLocalProviderFiles("xmltv")
-	Data.XMLTV.Mapping = make(map[string]interface{})
-
+	// Build locally, publish with one swap (C6): mapping readers
+	// keep the previous complete XMLTV map during the parse.
+	xmltvFiles := getLocalProviderFiles("xmltv")
 	var tmpMap = make(map[string]interface{})
 
 	var friendlyDisplayName = func(channel Channel) (displayName string) {
@@ -661,16 +659,16 @@ func createXEPGMapping() {
 		return
 	}
 
-	if len(Data.XMLTV.Files) > 0 {
+	if len(xmltvFiles) > 0 {
 
 		// For multiple large files, process in parallel for better performance
-		if len(Data.XMLTV.Files) > 1 {
-			showInfo("XEPG:" + fmt.Sprintf("Processing %d XMLTV files in parallel", len(Data.XMLTV.Files)))
+		if len(xmltvFiles) > 1 {
+			showInfo("XEPG:" + fmt.Sprintf("Processing %d XMLTV files in parallel", len(xmltvFiles)))
 		}
 
-		for i := len(Data.XMLTV.Files) - 1; i >= 0; i-- {
+		for i := len(xmltvFiles) - 1; i >= 0; i-- {
 
-			var file = Data.XMLTV.Files[i]
+			var file = xmltvFiles[i]
 
 			var err error
 			var fileID = strings.TrimSuffix(getFilenameFromPath(file), path.Ext(getFilenameFromPath(file)))
@@ -680,7 +678,7 @@ func createXEPGMapping() {
 			var xmltv XMLTV
 			err = getLocalXMLTV(file, &xmltv)
 			if err != nil {
-				Data.XMLTV.Files = append(Data.XMLTV.Files[:i], Data.XMLTV.Files[i+1:]...)
+				xmltvFiles = append(xmltvFiles[:i], xmltvFiles[i+1:]...)
 				var errMsg = err.Error()
 				err = errors.New(getProviderParameter(fileID, "xmltv", "name") + ": " + errMsg)
 				ShowError(err, 000)
@@ -721,14 +719,12 @@ func createXEPGMapping() {
 				}
 
 				tmpMap[getFilenameFromPath(file)] = xmltvMap
-				Data.XMLTV.Mapping[getFilenameFromPath(file)] = xmltvMap
 
 			}
 
 		}
 
-		Data.XMLTV.Mapping = tmpMap
-		tmpMap = make(map[string]interface{})
+		// tmpMap is published below, after the dummy entry is added.
 
 	} else {
 
@@ -758,7 +754,12 @@ func createXEPGMapping() {
 
 	}
 
-	Data.XMLTV.Mapping["Threadfin Dummy"] = dummy
+	tmpMap["Threadfin Dummy"] = dummy
+
+	dataMutex.Lock()
+	Data.XMLTV.Files = xmltvFiles
+	Data.XMLTV.Mapping = tmpMap
+	dataMutex.Unlock()
 
 	return
 }
@@ -919,8 +920,9 @@ func (index *channelIdentityIndex) lookup(stream M3UChannelStructXEPG, claimed m
 }
 
 func inactiveStreamURLSet() map[string]bool {
-	urls := make(map[string]bool, len(Data.Streams.Inactive))
-	for _, channel := range Data.Streams.Inactive {
+	inactive := snapshotStreamsInactive()
+	urls := make(map[string]bool, len(inactive))
+	for _, channel := range inactive {
 		chMap, ok := channel.(map[string]interface{})
 		if !ok {
 			continue
@@ -935,18 +937,25 @@ func inactiveStreamURLSet() map[string]bool {
 // XEPG Datenbank erstellen / aktualisieren
 func createXEPGDatabase() (err error) {
 
-	Data.Cache.Streams.Active = make([]string, 0, System.UnfilteredChannelLimit)
+	// Copy-on-write (C6): the rebuild mutates a local channel map
+	// and publishes it at each save point; lineup/M3U/UI readers
+	// keep the previous complete database during the rebuild.
+	cacheActive := make([]string, 0, System.UnfilteredChannelLimit)
+	defer func() {
+		dataMutex.Lock()
+		Data.Cache.Streams.Active = cacheActive
+		dataMutex.Unlock()
+	}()
 
 	// Clear streaming URL cache
-	Data.Cache.StreamingURLS = make(map[string]StreamInfo)
-	saveMapToJSONFile(System.File.URLS, Data.Cache.StreamingURLS)
+	saveMapToJSONFile(System.File.URLS, resetStreamingURLS())
 
-	Data.XEPG.Channels, err = loadJSONFileToMap(System.File.XEPG)
+	channels, err := loadJSONFileToMap(System.File.XEPG)
 	if err != nil {
 		ShowError(err, 1004)
 		return err
 	}
-	if Data.XEPG.Channels == nil {
+	if channels == nil {
 		// A database file containing JSON null loads as a nil map;
 		// proceeding would panic on assignment or save the nil back
 		// over the file. Refuse and keep the file untouched.
@@ -965,15 +974,18 @@ func createXEPGDatabase() (err error) {
 	if err := json.Unmarshal(settings_json, &loadedSettings); err != nil {
 		return err
 	}
+	settingsFilesMutex.Lock()
 	Settings = loadedSettings
+	settingsFilesMutex.Unlock()
 
 	// Remove duplicate channels from existing XEPG database based on new hash logic
-	removeDuplicateChannels()
+	removeDuplicateChannels(channels)
 
 	// Decode the active streams once; every phase below reuses them
 	// instead of re-marshalling each stream per lookup.
-	streams := make([]M3UChannelStructXEPG, 0, len(Data.Streams.Active))
-	for _, dsa := range Data.Streams.Active {
+	activeStreams := snapshotStreamsActive()
+	streams := make([]M3UChannelStructXEPG, 0, len(activeStreams))
+	for _, dsa := range activeStreams {
 		var m3uChannel M3UChannelStructXEPG
 		if err = json.Unmarshal([]byte(mapToJSON(dsa)), &m3uChannel); err != nil {
 			return err
@@ -985,8 +997,8 @@ func createXEPGDatabase() (err error) {
 	}
 
 	// Decode the stored channels once, same reason.
-	dbChannels := make(map[string]XEPGChannelStruct, len(Data.XEPG.Channels))
-	for id, dxc := range Data.XEPG.Channels {
+	dbChannels := make(map[string]XEPGChannelStruct, len(channels))
+	for id, dxc := range channels {
 		var xepgChannel XEPGChannelStruct
 		if err = json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel); err != nil {
 			return err
@@ -1009,12 +1021,13 @@ func createXEPGDatabase() (err error) {
 		if url, ok := rewrites[channelMatchKey(xepgChannel.TvgID, xepgChannel.TvgName)]; ok && xepgChannel.URL != url {
 			xepgChannel.URL = url
 			dbChannels[id] = xepgChannel
-			Data.XEPG.Channels[id] = xepgChannel
+			channels[id] = xepgChannel
 			urlsChanged = true
 		}
 	}
 	if urlsChanged {
-		if err = saveMapToJSONFile(System.File.XEPG, Data.XEPG.Channels); err != nil {
+		publishXEPGChannels(channels)
+		if err = saveMapToJSONFile(System.File.XEPG, channels); err != nil {
 			ShowError(err, 000)
 			return err
 		}
@@ -1027,7 +1040,7 @@ func createXEPGDatabase() (err error) {
 		for {
 			id := "x-ID." + strconv.FormatInt(int64(nextXEPGID), 10)
 			nextXEPGID++
-			if _, ok := Data.XEPG.Channels[id]; !ok {
+			if _, ok := channels[id]; !ok {
 				return id
 			}
 		}
@@ -1045,9 +1058,14 @@ func createXEPGDatabase() (err error) {
 		sortedIDs = append(sortedIDs, id)
 	}
 	sort.Slice(sortedIDs, func(i, j int) bool {
-		activeI, activeJ := dbChannels[sortedIDs[i]].XActive, dbChannels[sortedIDs[j]].XActive
-		if activeI != activeJ {
-			return activeI
+		// Present, active channels keep their number first; a
+		// quarantined channel still reserves its number (so restoration
+		// is intact), but loses a duplicate-number dispute against a
+		// channel that is actually here.
+		priI := dbChannels[sortedIDs[i]].XActive && !channelInQuarantine(dbChannels[sortedIDs[i]])
+		priJ := dbChannels[sortedIDs[j]].XActive && !channelInQuarantine(dbChannels[sortedIDs[j]])
+		if priI != priJ {
+			return priI
 		}
 		return sortedIDs[i] < sortedIDs[j]
 	})
@@ -1055,7 +1073,7 @@ func createXEPGDatabase() (err error) {
 		xepgChannel := dbChannels[id]
 		if len(xepgChannel.XChannelID) == 0 {
 			delete(dbChannels, id)
-			delete(Data.XEPG.Channels, id)
+			delete(channels, id)
 			continue
 		}
 		if allocator.reserve(xepgChannel.XChannelID) {
@@ -1063,7 +1081,7 @@ func createXEPGDatabase() (err error) {
 			xepgChannel.XChannelID = allocator.freeNumber(Settings.MappingFirstChannel)
 			xepgChannel.TvgChno = xepgChannel.XChannelID
 			dbChannels[id] = xepgChannel
-			Data.XEPG.Channels[id] = xepgChannel
+			channels[id] = xepgChannel
 			showInfo(fmt.Sprintf("XEPG:Duplicate channel number %s on %s (%s), renumbered to %s", duplicate, id, xepgChannel.XName, xepgChannel.XChannelID))
 		}
 	}
@@ -1077,7 +1095,7 @@ func createXEPGDatabase() (err error) {
 	identityIndex := buildChannelIdentityIndex(dbChannels, streams)
 	inactiveURLs := inactiveStreamURLSet()
 	filters := decodeFilters()
-	xmltvIndex := buildXMLTVChannelIndex(Data.XMLTV.Mapping)
+	xmltvIndex := buildXMLTVChannelIndex(snapshotXMLTVMapping())
 	claimed := make(map[string]bool)
 
 	for _, m3uChannel := range streams {
@@ -1086,7 +1104,7 @@ func createXEPGDatabase() (err error) {
 		var currentXEPGID string
 
 		m3uChannelHash := channelIdentityHash(m3uChannel.URL, m3uChannel.TvgID, m3uChannel.FileM3UID)
-		Data.Cache.Streams.Active = append(Data.Cache.Streams.Active, m3uChannelHash)
+		cacheActive = append(cacheActive, m3uChannelHash)
 
 		if val, ok := xepgChannelsValuesMap[m3uChannelHash]; ok {
 			channelExists = true
@@ -1107,6 +1125,16 @@ func createXEPGDatabase() (err error) {
 		case true:
 			claimed[currentXEPGID] = true
 			xepgChannel := dbChannels[currentXEPGID]
+
+			// A quarantined channel that reappears is restored intact
+			// (M26): same stored entry, mapping and number, stamp
+			// cleared. Its number was reserved for the whole quarantine
+			// (the allocator reserves every stored channel), so no new
+			// channel could take it meanwhile.
+			if channelInQuarantine(xepgChannel) {
+				showInfo(fmt.Sprintf("XEPG:Channel %s (%s) reappeared, restored from quarantine", currentXEPGID, xepgChannel.XName))
+				xepgChannel.QuarantineSince = 0
+			}
 
 			// Identity fields always follow the provider, including for
 			// manually deactivated channels: without this, cleanup
@@ -1135,7 +1163,7 @@ func createXEPGDatabase() (err error) {
 				// Respect manual deactivation; identity was refreshed
 				// above so the channel survives cleanup.
 				dbChannels[currentXEPGID] = xepgChannel
-				Data.XEPG.Channels[currentXEPGID] = xepgChannel
+				channels[currentXEPGID] = xepgChannel
 				continue
 			}
 
@@ -1173,7 +1201,7 @@ func createXEPGDatabase() (err error) {
 			}
 
 			dbChannels[currentXEPGID] = xepgChannel
-			Data.XEPG.Channels[currentXEPGID] = xepgChannel
+			channels[currentXEPGID] = xepgChannel
 
 		case false:
 			// Neuer Kanal
@@ -1234,7 +1262,7 @@ func createXEPGDatabase() (err error) {
 			newChannel.TvgChno = xChannelID
 			newChannel.XChannelID = xChannelID
 			newChannel.ChannelUniqueID = m3uChannelHash
-			Data.XEPG.Channels[xepg] = newChannel
+			channels[xepg] = newChannel
 			dbChannels[xepg] = newChannel
 			xepgChannelsValuesMap[m3uChannelHash] = newChannel
 			claimed[xepg] = true
@@ -1244,7 +1272,8 @@ func createXEPGDatabase() (err error) {
 
 	showInfo("XEPG:" + "Save DB file")
 
-	err = saveMapToJSONFile(System.File.XEPG, Data.XEPG.Channels)
+	publishXEPGChannels(channels)
+	err = saveMapToJSONFile(System.File.XEPG, channels)
 	if err != nil {
 		return
 	}
@@ -1271,7 +1300,7 @@ func buildBackupStreamIndex() *backupStreamIndex {
 		ambiguous:  make(map[string]bool),
 	}
 	normalizedNames := make(map[string]string)
-	for _, stream := range Data.Streams.Active {
+	for _, stream := range snapshotStreamsActive() {
 		var m3uChannel M3UChannelStructXEPG
 		if err := json.Unmarshal([]byte(mapToJSON(stream)), &m3uChannel); err != nil {
 			continue
@@ -1313,16 +1342,22 @@ func (index *backupStreamIndex) lookup(name string) *BackupStream {
 
 // Kanäle automatisch zuordnen und das Mapping überprüfen
 func mapping() (err error) {
-	if xepgWipeGuardBlocked(len(Data.XEPG.Channels), len(Data.Cache.Streams.Active), Data.XEPG.Channels == nil) {
-		return fmt.Errorf("XEPG mapping aborted: no active streams collected while the database holds %d channels, keeping the existing mapping untouched", len(Data.XEPG.Channels))
+	// Mutate a snapshot clone, publish at the end (C6).
+	channels := snapshotXEPGChannels()
+	dataMutex.RLock()
+	cacheActiveCount := len(Data.Cache.Streams.Active)
+	dataMutex.RUnlock()
+	if xepgWipeGuardBlocked(len(channels), cacheActiveCount, channels == nil) {
+		return fmt.Errorf("XEPG mapping aborted: no active streams collected while the database holds %d channels, keeping the existing mapping untouched", len(channels))
 	}
 	showInfo("XEPG:" + "Map channels")
 
 	filters := decodeFilters()
-	xmltvIndex := buildXMLTVChannelIndex(Data.XMLTV.Mapping)
+	xmltvMapping := snapshotXMLTVMapping()
+	xmltvIndex := buildXMLTVChannelIndex(xmltvMapping)
 	var backupIndex *backupStreamIndex // built lazily, only if a channel names a backup
 
-	for xepg, dxc := range Data.XEPG.Channels {
+	for xepg, dxc := range channels {
 
 		var xepgChannel XEPGChannelStruct
 		err = json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
@@ -1332,6 +1367,14 @@ func mapping() (err error) {
 
 		if xepgChannel.TvgName == "" {
 			xepgChannel.TvgName = xepgChannel.Name
+		}
+
+		// Quarantined channels are absent from the provider: leave
+		// their mapping exactly as stored until they reappear or the
+		// quarantine expires (M26). No auto-mapping, no dummy PPV, no
+		// backup resolution against streams that are not theirs.
+		if channelInQuarantine(xepgChannel) {
+			continue
 		}
 
 		if (xepgChannel.XBackupChannel1 != "" && xepgChannel.XBackupChannel1 != "-") || (xepgChannel.XBackupChannel2 != "" && xepgChannel.XBackupChannel2 != "-") || (xepgChannel.XBackupChannel3 != "" && xepgChannel.XBackupChannel3 != "-") {
@@ -1368,7 +1411,7 @@ func mapping() (err error) {
 				xepgChannel.XmltvFile = "-"
 				xepgChannel.XMapping = "-"
 			}
-			Data.XEPG.Channels[xepg] = xepgChannel
+			channels[xepg] = xepgChannel
 		}
 
 		// Überprüfen, ob die zugeordneten XMLTV Dateien und Kanäle noch existieren.
@@ -1382,7 +1425,7 @@ func mapping() (err error) {
 			// for the user to fix, as before).
 			mappingExists := file == "Threadfin Dummy" || xepgChannel.Live
 			if !mappingExists {
-				if value, ok := Data.XMLTV.Mapping[file].(map[string]interface{}); ok {
+				if value, ok := xmltvMapping[file].(map[string]interface{}); ok {
 					if _, ok := value[mapping].(map[string]interface{}); ok {
 						mappingExists = true
 					}
@@ -1400,13 +1443,14 @@ func mapping() (err error) {
 				xepgChannel.XMapping = "-"
 			}
 
-			Data.XEPG.Channels[xepg] = xepgChannel
+			channels[xepg] = xepgChannel
 
 		}
 
 	}
 
-	err = saveMapToJSONFile(System.File.XEPG, Data.XEPG.Channels)
+	publishXEPGChannels(channels)
+	err = saveMapToJSONFile(System.File.XEPG, channels)
 	if err != nil {
 		return
 	}
@@ -1481,7 +1525,7 @@ func xmlAttrEscape(value string) string {
 // exactly the same set (previously programmes could be emitted for a
 // channel that had been omitted).
 func channelEmittedInGuide(channel XEPGChannelStruct) bool {
-	if !channel.XActive || channel.XHideChannel {
+	if !channel.XActive || channel.XHideChannel || channelInQuarantine(channel) {
 		return false
 	}
 	return channel.XName != "" || (Settings.XepgReplaceChannelTitle && channel.XMapping == "PPV")
@@ -1490,24 +1534,28 @@ func channelEmittedInGuide(channel XEPGChannelStruct) bool {
 // XMLTV Datei erstellen
 func createXMLTVFile() (err error) {
 
-	Data.Cache.ImagesFiles = []string{}
-	Data.Cache.ImagesURLS = []string{}
-	Data.Cache.ImagesCache = []string{}
+	// Local inventory (was shared Data.Cache slices raced by
+	// concurrent guide generations, C6).
+	imagesCacheFiles := []string{}
 
 	files, err := os.ReadDir(System.Folder.ImagesCache)
 	if err == nil {
 
 		for _, file := range files {
 
-			if indexOfString(file.Name(), Data.Cache.ImagesCache) == -1 {
-				Data.Cache.ImagesCache = append(Data.Cache.ImagesCache, file.Name())
+			if indexOfString(file.Name(), imagesCacheFiles) == -1 {
+				imagesCacheFiles = append(imagesCacheFiles, file.Name())
 			}
 
 		}
 
 	}
+	_ = imagesCacheFiles
 
-	if len(Data.XMLTV.Files) == 0 && len(Data.Streams.Active) == 0 {
+	dataMutex.RLock()
+	xmltvFileCount := len(Data.XMLTV.Files)
+	dataMutex.RUnlock()
+	if xmltvFileCount == 0 && len(snapshotStreamsActive()) == 0 {
 		// Nothing to generate from: keep the previous guide and the
 		// channel database untouched instead of wiping the database in
 		// memory (a later save would have persisted the wipe).
@@ -1568,7 +1616,7 @@ func createXMLTVFile() (err error) {
 	}
 	var entries []channelEntry
 
-	for _, dxc := range Data.XEPG.Channels {
+	for _, dxc := range snapshotXEPGChannels() {
 		var xepgChannel XEPGChannelStruct
 		if err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel); err == nil {
 			if xepgChannel.TvgName == "" {
@@ -2168,14 +2216,12 @@ func getLocalXMLTV(file string, xmltv *XMLTV) (err error) {
 	// Serve the cached parse only while the file on disk is unchanged:
 	// keying the cache by path alone re-served a stale parse after the
 	// provider file was replaced inside the same cycle (M29).
-	if cached, ok := Data.Cache.XMLTV[file]; ok &&
-		cached.cacheSize == fileInfo.Size() && cached.cacheModTime.Equal(fileInfo.ModTime()) {
+	xmltvCacheMutex.RLock()
+	cached, ok := Data.Cache.XMLTV[file]
+	xmltvCacheMutex.RUnlock()
+	if ok && cached.cacheSize == fileInfo.Size() && cached.cacheModTime.Equal(fileInfo.ModTime()) {
 		*xmltv = cached
 		return nil
-	}
-
-	if len(Data.Cache.XMLTV) == 0 {
-		Data.Cache.XMLTV = make(map[string]XMLTV)
 	}
 
 	var parsed XMLTV
@@ -2198,7 +2244,12 @@ func getLocalXMLTV(file string, xmltv *XMLTV) (err error) {
 	buildProgramIndex(&parsed)
 	parsed.cacheModTime = fileInfo.ModTime()
 	parsed.cacheSize = fileInfo.Size()
+	xmltvCacheMutex.Lock()
+	if Data.Cache.XMLTV == nil {
+		Data.Cache.XMLTV = make(map[string]XMLTV)
+	}
 	Data.Cache.XMLTV[file] = parsed
+	xmltvCacheMutex.Unlock()
 	*xmltv = parsed
 
 	return nil
@@ -2283,7 +2334,7 @@ func createM3UFile() {
 		ShowError(err, 000)
 	}
 
-	saveMapToJSONFile(System.File.URLS, Data.Cache.StreamingURLS)
+	saveMapToJSONFile(System.File.URLS, snapshotStreamingURLS())
 
 	return
 }
@@ -2301,14 +2352,67 @@ func xepgWipeGuardBlocked(channelCount, activeStreamCount int, databaseNil bool)
 	return channelCount > 0 && activeStreamCount == 0
 }
 
+// quarantineDuration is how long a vanished channel's mapping is kept
+// before definitive deletion (M26, decided 2026-12-10: 30 days).
+const quarantineDuration = 30 * 24 * time.Hour
+
+// channelInQuarantine reports whether a channel is currently quarantined:
+// kept in the database with its mapping and number, but excluded from
+// the lineup and the guide until it reappears or the quarantine expires.
+func channelInQuarantine(channel XEPGChannelStruct) bool {
+	return channel.QuarantineSince > 0
+}
+
+// quarantineAction decides the fate of a stored channel at cleanup time.
+// present means the channel was matched among the active streams of this
+// refresh (primary hash or fallback identity). It returns whether the
+// channel stays in the database and the quarantine stamp to persist:
+// present clears the stamp (restoration), a first absence stamps now, a
+// continued absence keeps the original stamp, and an absence lasting
+// quarantineDuration or more deletes the channel for good.
+func quarantineAction(since int64, present bool, now time.Time) (keep bool, stamp int64) {
+	if present {
+		return true, 0
+	}
+	if since <= 0 {
+		return true, now.Unix()
+	}
+	if now.Unix()-since >= int64(quarantineDuration/time.Second) {
+		return false, 0
+	}
+	return true, since
+}
+
+// setQuarantineStamp persists a quarantine stamp on a stored channel
+// without dropping unknown fields: channels loaded from disk are generic
+// maps, channels touched during this refresh may already be structs.
+func setQuarantineStamp(channels map[string]interface{}, id string, channel XEPGChannelStruct, stamp int64) {
+	if stored, ok := channels[id].(map[string]interface{}); ok {
+		if stamp > 0 {
+			stored["x-quarantine-since"] = stamp
+		} else {
+			delete(stored, "x-quarantine-since")
+		}
+		channels[id] = stored
+		return
+	}
+	channel.QuarantineSince = stamp
+	channels[id] = channel
+}
+
 // XEPG Datenbank bereinigen
 func cleanupXEPG() {
 
-	if xepgWipeGuardBlocked(len(Data.XEPG.Channels), len(Data.Cache.Streams.Active), Data.XEPG.Channels == nil) {
-		ShowError(fmt.Errorf("XEPG cleanup aborted: no active streams collected while the database holds %d channels, keeping the existing mapping untouched", len(Data.XEPG.Channels)), 000)
+	channels := snapshotXEPGChannels()
+	dataMutex.RLock()
+	cacheActive := Data.Cache.Streams.Active
+	dataMutex.RUnlock()
+	if xepgWipeGuardBlocked(len(channels), len(cacheActive), channels == nil) {
+		ShowError(fmt.Errorf("XEPG cleanup aborted: no active streams collected while the database holds %d channels, keeping the existing mapping untouched", len(channels)), 000)
 		return
 	}
 
+	settingsFilesMutex.RLock()
 	sourceIDs := make(map[string]bool, len(Settings.Files.M3U)+len(Settings.Files.HDHR))
 	for source := range Settings.Files.M3U {
 		sourceIDs[source] = true
@@ -2316,18 +2420,20 @@ func cleanupXEPG() {
 	for source := range Settings.Files.HDHR {
 		sourceIDs[source] = true
 	}
+	settingsFilesMutex.RUnlock()
 
 	// Set lookup instead of a linear scan of every active stream hash
 	// for every stored channel (quadratic on large databases, M29).
-	activeHashes := make(map[string]bool, len(Data.Cache.Streams.Active))
-	for _, hash := range Data.Cache.Streams.Active {
+	activeHashes := make(map[string]bool, len(cacheActive))
+	for _, hash := range cacheActive {
 		activeHashes[hash] = true
 	}
 
 	showInfo("XEPG:" + fmt.Sprintf("Cleanup database"))
-	Data.XEPG.XEPGCount = 0
+	activeCount := 0
+	now := time.Now()
 
-	for id, dxc := range Data.XEPG.Channels {
+	for id, dxc := range channels {
 
 		var xepgChannel XEPGChannelStruct
 		err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
@@ -2339,29 +2445,45 @@ func cleanupXEPG() {
 
 			m3uChannelHash := channelIdentityHash(xepgChannel.URL, xepgChannel.TvgID, xepgChannel.FileM3UID)
 
-			if !activeHashes[m3uChannelHash] {
-				delete(Data.XEPG.Channels, id)
-			} else if xepgChannel.XActive && !xepgChannel.XHideChannel {
-				Data.XEPG.XEPGCount++
+			// A channel absent from the active streams (or whose
+			// source was removed) is quarantined instead of deleted
+			// (M26): mapping and number are kept for 30 days, excluded
+			// from lineup and guide, restored intact on reappearance,
+			// deleted for good only after 30 continuous days absent.
+			present := activeHashes[m3uChannelHash] && sourceIDs[xepgChannel.FileM3UID]
+			keep, stamp := quarantineAction(xepgChannel.QuarantineSince, present, now)
+			switch {
+			case !keep:
+				delete(channels, id)
+				showInfo(fmt.Sprintf("XEPG:Channel %s (%s) deleted after 30 days in quarantine", id, xepgChannel.XName))
+			case stamp != xepgChannel.QuarantineSince:
+				setQuarantineStamp(channels, id, xepgChannel, stamp)
+				if stamp > 0 {
+					showInfo(fmt.Sprintf("XEPG:Channel %s (%s) vanished, mapping quarantined for 30 days", id, xepgChannel.XName))
+				}
 			}
 
-			if !sourceIDs[xepgChannel.FileM3UID] {
-				delete(Data.XEPG.Channels, id)
+			if keep && present && xepgChannel.XActive && !xepgChannel.XHideChannel {
+				activeCount++
 			}
 
 		}
 
 	}
 
-	err := saveMapToJSONFile(System.File.XEPG, Data.XEPG.Channels)
+	publishXEPGChannels(channels)
+	dataMutex.Lock()
+	Data.XEPG.XEPGCount = int64(activeCount)
+	dataMutex.Unlock()
+	err := saveMapToJSONFile(System.File.XEPG, channels)
 	if err != nil {
 		ShowError(err, 000)
 		return
 	}
 
-	showInfo("XEPG Channels:" + fmt.Sprintf("%d", Data.XEPG.XEPGCount))
+	showInfo("XEPG Channels:" + fmt.Sprintf("%d", activeCount))
 
-	if len(Data.Streams.Active) > 0 && Data.XEPG.XEPGCount == 0 {
+	if len(snapshotStreamsActive()) > 0 && activeCount == 0 {
 		showWarning(2005)
 	}
 
@@ -2369,7 +2491,7 @@ func cleanupXEPG() {
 }
 
 // Remove duplicate channels from XEPG database using consistent hash logic
-func removeDuplicateChannels() {
+func removeDuplicateChannels(channels map[string]interface{}) {
 	showInfo("XEPG:" + "Remove duplicate channels")
 
 	// Track channels by hash to identify exact duplicates (same URL + name + source)
@@ -2377,7 +2499,7 @@ func removeDuplicateChannels() {
 	var channelsToRemove []string
 	var duplicatesFound int
 
-	for id, dxc := range Data.XEPG.Channels {
+	for id, dxc := range channels {
 		var xepgChannel XEPGChannelStruct
 		err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
 		if err != nil {
@@ -2392,7 +2514,7 @@ func removeDuplicateChannels() {
 
 		// Check for hash-based duplicates (exact same content)
 		if existingChannelID, exists := hashToChannelID[channelHash]; exists {
-			channelsToRemove = append(channelsToRemove, handleDuplicate(id, existingChannelID, "hash"))
+			channelsToRemove = append(channelsToRemove, handleDuplicate(channels, id, existingChannelID, "hash"))
 			duplicatesFound++
 		} else {
 			hashToChannelID[channelHash] = id
@@ -2407,13 +2529,14 @@ func removeDuplicateChannels() {
 
 	// Remove duplicate channels
 	for _, channelID := range channelsToRemove {
-		delete(Data.XEPG.Channels, channelID)
+		delete(channels, channelID)
 	}
 
 	if duplicatesFound > 0 {
 		showInfo(fmt.Sprintf("XEPG:Removed %d duplicate channels", duplicatesFound))
 		// Save the cleaned database
-		err := saveMapToJSONFile(System.File.XEPG, Data.XEPG.Channels)
+		publishXEPGChannels(channels)
+		err := saveMapToJSONFile(System.File.XEPG, channels)
 		if err != nil {
 			ShowError(err, 000)
 		}
@@ -2423,8 +2546,8 @@ func removeDuplicateChannels() {
 }
 
 // Helper function to get channel by ID
-func getChannelByID(id string) *XEPGChannelStruct {
-	if dxc, exists := Data.XEPG.Channels[id]; exists {
+func getChannelByID(channels map[string]interface{}, id string) *XEPGChannelStruct {
+	if dxc, exists := channels[id]; exists {
 		var channel XEPGChannelStruct
 		if err := json.Unmarshal([]byte(mapToJSON(dxc)), &channel); err == nil {
 			return &channel
@@ -2434,9 +2557,9 @@ func getChannelByID(id string) *XEPGChannelStruct {
 }
 
 // Helper function to handle duplicate channel removal
-func handleDuplicate(currentID, existingID, duplicateType string) string {
-	currentChannel := getChannelByID(currentID)
-	existingChannel := getChannelByID(existingID)
+func handleDuplicate(channels map[string]interface{}, currentID, existingID, duplicateType string) string {
+	currentChannel := getChannelByID(channels, currentID)
+	existingChannel := getChannelByID(channels, existingID)
 
 	if currentChannel == nil || existingChannel == nil {
 		return currentID // Default to removing current
@@ -2484,7 +2607,7 @@ func getStreamByChannelID(channelID string) (playlistID, streamURL string, err e
 
 	err = errors.New("Channel not found")
 
-	for _, dxc := range Data.XEPG.Channels {
+	for _, dxc := range snapshotXEPGChannels() {
 
 		var xepgChannel XEPGChannelStruct
 		err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)

@@ -76,7 +76,6 @@ type SystemStruct struct {
 	IPAddressesV6          []string
 	Name                   string
 	OS                     string
-	ScanInProgress         int
 
 	Notification map[string]Notification
 
@@ -199,6 +198,12 @@ type XEPGChannelStruct struct {
 	BackupChannel2     *BackupStream `json:"backup_channel_2"`
 	BackupChannel3     *BackupStream `json:"backup_channel_3"`
 	ChannelUniqueID    string        `json:"channelUniqueID"`
+	// QuarantineSince is the Unix time at which a channel that vanished
+	// from the provider entered quarantine (M26): its mapping is kept
+	// for 30 days, excluded from lineup and guide, and restored intact
+	// if the channel reappears. Zero means not quarantined; databases
+	// written before this field existed load with zero.
+	QuarantineSince int64 `json:"x-quarantine-since,omitempty"`
 }
 
 // M3UChannelStructXEPG : M3U Struktur für XEPG
@@ -314,7 +319,7 @@ type SettingsStruct struct {
 	ThreadfinAutoUpdate       bool                  `json:"ThreadfinAutoUpdate"`
 	StoreBufferInRAM          bool                  `json:"storeBufferInRAM"`
 	ForceHttps                bool                  `json:"forceHttps"`
-    ExcludeStreamHttps        bool                  `json:"excludeStreamHttps"`
+	ExcludeStreamHttps        bool                  `json:"excludeStreamHttps"`
 	HttpsPort                 int                   `json:"httpsPort"`
 	BindIpAddress             string                `json:"bindIpAddress"`
 	HttpsThreadfinDomain      string                `json:"httpsThreadfinDomain"`

@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/avfs/avfs"
 	"golang.org/x/text/cases"
@@ -44,7 +45,133 @@ var (
 	infoMutex   sync.Mutex
 	logMutex    sync.Mutex
 	systemMutex sync.Mutex
+	// streamingURLsMutex guards Data.Cache.StreamingURLS (C6):
+	// lineup/M3U generation inserts while stream requests look up
+	// and refresh paths reset the map. Leaf lock, held only for
+	// map access and snapshot copies, never during I/O.
+	streamingURLsMutex sync.RWMutex
+	// dataMutex guards the published Data snapshots (C6):
+	// XEPG.Channels, XMLTV.Mapping, Streams, Playlist groups,
+	// StreamPreviewUI and Filter. Builders work on local
+	// copy-on-write values and publish with a short swap; readers
+	// take snapshots. It is never held during downloads, parsing
+	// or file writes, so streaming and UI stay responsive during
+	// a refresh. Leaf lock: no other lock is taken while holding
+	// it.
+	dataMutex sync.RWMutex
+	// xepgBuildClaim serializes XEPG database builds (buildXEPG /
+	// updateXEPG): the loser skips, exactly like the old
+	// ScanInProgress check, but the claim is atomic instead of
+	// check-then-set on a plain int. Streams never take it.
+	xepgBuildClaim atomic.Bool
+	// regenMutex guards xepgRegenPending and
+	// System.BackgroundProcess in saveXEpgMapping.
+	regenMutex sync.Mutex
+	// pmsCacheMutex guards Data.Cache.PMS (guide-number cache,
+	// PMS lineup path); xmltvCacheMutex guards Data.Cache.XMLTV
+	// (parsed-guide cache). Both leaf locks, map access only;
+	// parsing and file writes happen outside.
+	pmsCacheMutex   sync.Mutex
+	xmltvCacheMutex sync.RWMutex
+	// settingsFilesMutex guards Settings.Files.* maps and their
+	// inner provider entries (C6): stream admission reads them
+	// while refresh/DVR builds mutate counters and compatibility.
+	// Leaf lock, short sections only.
+	settingsFilesMutex sync.RWMutex
+	// settingsSaveMutex serializes saveSettings so concurrent
+	// saves cannot interleave marshal/write/assign.
+	settingsSaveMutex sync.Mutex
+	// providerClaimMutex + providerClaims: one download run per
+	// provider file type at a time (maintenance vs UI update).
+	providerClaimMutex sync.Mutex
+	providerClaims     = make(map[string]bool)
+	// scanCounter counts running scans/builds (C6). It lives
+	// outside SystemStruct so copying System stays lock-free.
+	scanCounter atomic.Int32
 )
+
+// getSettingsFiles returns the provider map for a file type.
+// Callers must not mutate it; writers clone and publish through
+// setSettingsFiles.
+func getSettingsFiles(fileType string) map[string]interface{} {
+	settingsFilesMutex.RLock()
+	defer settingsFilesMutex.RUnlock()
+	switch fileType {
+	case "m3u":
+		return Settings.Files.M3U
+	case "hdhr":
+		return Settings.Files.HDHR
+	case "xmltv":
+		return Settings.Files.XMLTV
+	}
+	return nil
+}
+
+func setSettingsFiles(fileType string, files map[string]interface{}) {
+	settingsFilesMutex.Lock()
+	defer settingsFilesMutex.Unlock()
+	switch fileType {
+	case "m3u":
+		Settings.Files.M3U = files
+	case "hdhr":
+		Settings.Files.HDHR = files
+	case "xmltv":
+		Settings.Files.XMLTV = files
+	}
+}
+
+func setSettingsFilter(filter map[int64]interface{}) {
+	settingsFilesMutex.Lock()
+	defer settingsFilesMutex.Unlock()
+	Settings.Filter = filter
+}
+
+// claimProviderDownload claims the download slot for a file type;
+// the loser skips instead of downloading the same provider files
+// concurrently (double provider connections, torn counters).
+func claimProviderDownload(fileType string) (release func(), ok bool) {
+	providerClaimMutex.Lock()
+	defer providerClaimMutex.Unlock()
+	if providerClaims[fileType] {
+		return nil, false
+	}
+	providerClaims[fileType] = true
+	return func() {
+		providerClaimMutex.Lock()
+		delete(providerClaims, fileType)
+		providerClaimMutex.Unlock()
+	}, true
+}
+
+// Scan status helpers (C6). The scan counter is not a
+// flag: overlapping scans (DVR build + XEPG build + mapping regen)
+// each begin/end once, so one finishing no longer clears the
+// status of another still running.
+func scanInProgress() bool { return scanCounter.Load() != 0 }
+
+func scanInProgressInt() int {
+	if scanInProgress() {
+		return 1
+	}
+	return 0
+}
+
+func beginScan() { scanCounter.Add(1) }
+func endScan()   { scanCounter.Add(-1) }
+
+// claimXEPGBuild atomically claims the XEPG build slot.
+func claimXEPGBuild() bool {
+	if !xepgBuildClaim.CompareAndSwap(false, true) {
+		return false
+	}
+	beginScan()
+	return true
+}
+
+func releaseXEPGBuild() {
+	endScan()
+	xepgBuildClaim.Store(false)
+}
 
 // Init : Systeminitialisierung
 func Init() (err error) {
@@ -256,7 +383,7 @@ func StartSystem(updateProviderFiles bool) (err error) {
 
 	setDeviceID()
 
-	if System.ScanInProgress == 1 {
+	if scanInProgress() {
 		showInfo("StartSystem:scan already in progress, skipping")
 		return
 	}

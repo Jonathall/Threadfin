@@ -117,7 +117,7 @@ func getLineupStatus() (jsonContent []byte, err error) {
 
 	var lineupStatus LineupStatus
 
-	lineupStatus.ScanInProgress = System.ScanInProgress
+	lineupStatus.ScanInProgress = scanInProgressInt()
 	lineupStatus.ScanPossible = 0
 	lineupStatus.Source = "Cable"
 	lineupStatus.SourceList = []string{"Cable"}
@@ -134,7 +134,7 @@ func getLineup() (jsonContent []byte, err error) {
 	switch Settings.EpgSource {
 
 	case "PMS":
-		for i, dsa := range Data.Streams.Active {
+		for i, dsa := range snapshotStreamsActive() {
 
 			var m3uChannel M3UChannelStructXEPG
 
@@ -175,7 +175,7 @@ func getLineup() (jsonContent []byte, err error) {
 		}
 
 	case "XEPG":
-		for _, dxc := range Data.XEPG.Channels {
+		for _, dxc := range snapshotXEPGChannels() {
 
 			var xepgChannel XEPGChannelStruct
 			err = json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
@@ -183,7 +183,7 @@ func getLineup() (jsonContent []byte, err error) {
 				return
 			}
 
-			if xepgChannel.XActive == true && !xepgChannel.XHideChannel {
+			if xepgChannel.XActive == true && !xepgChannel.XHideChannel && !channelInQuarantine(xepgChannel) {
 				var stream LineupStream
 				stream.GuideName = xepgChannel.XName
 				stream.GuideNumber = xepgChannel.XChannelID
@@ -203,14 +203,23 @@ func getLineup() (jsonContent []byte, err error) {
 
 	jsonContent, err = json.MarshalIndent(lineup, "", "  ")
 
+	pmsCacheMutex.Lock()
 	Data.Cache.PMS = nil
+	pmsCacheMutex.Unlock()
 
-	saveMapToJSONFile(System.File.URLS, Data.Cache.StreamingURLS)
+	saveMapToJSONFile(System.File.URLS, snapshotStreamingURLS())
 
 	return
 }
 
 func getGuideNumberPMS(channelName string) (pmsID string, err error) {
+
+	// The whole lookup/insert runs under pmsCacheMutex (C6):
+	// concurrent PMS lineup requests raced this map. The file
+	// load/save are small and PMS-only; the save itself runs
+	// outside the lock on a snapshot.
+	pmsCacheMutex.Lock()
+	defer pmsCacheMutex.Unlock()
 
 	if len(Data.Cache.PMS) == 0 {
 
@@ -259,7 +268,13 @@ func getGuideNumberPMS(channelName string) (pmsID string, err error) {
 
 		pmsID = getNewID(channelName)
 		Data.Cache.PMS[channelName] = pmsID
-		saveMapToJSONFile(System.File.PMS, Data.Cache.PMS)
+		snapshot := make(map[string]string, len(Data.Cache.PMS))
+		for name, id := range Data.Cache.PMS {
+			snapshot[name] = id
+		}
+		pmsCacheMutex.Unlock()
+		saveMapToJSONFile(System.File.PMS, snapshot)
+		pmsCacheMutex.Lock()
 
 	}
 

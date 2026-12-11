@@ -246,7 +246,9 @@ func updateServerSettings(request RequestStruct) (settings SettingsStruct, err e
 
 			if Settings.EpgSource == "XEPG" {
 
-				Data.Cache.Images, err = imgcache.New(System.Folder.ImagesCache, fmt.Sprintf("%s://%s/images/", System.ServerProtocol.WEB, System.Domain), Settings.CacheImages)
+				var newImagesCache *imgcache.Cache
+				newImagesCache, err = imgcache.New(System.Folder.ImagesCache, fmt.Sprintf("%s://%s/images/", System.ServerProtocol.WEB, System.Domain), Settings.CacheImages)
+				setImagesCache(newImagesCache)
 				if err != nil {
 					ShowError(err, 0)
 				}
@@ -260,7 +262,7 @@ func updateServerSettings(request RequestStruct) (settings SettingsStruct, err e
 				case true:
 					// Claim before launching so the maintenance purge
 					// cannot delete the cache mid-write (M40).
-					if Data.Cache.Images != nil && claimImageCaching() {
+					if imgc := imagesCache(); imgc != nil && claimImageCaching() {
 						go func() {
 							defer releaseImageCaching()
 
@@ -269,7 +271,7 @@ func updateServerSettings(request RequestStruct) (settings SettingsStruct, err e
 
 							showInfo("Image Caching:Images are cached")
 
-							Data.Cache.Images.Image.Caching()
+							imgc.Image.Caching()
 							showInfo("Image Caching:Done")
 
 							buildXEPG(false)
@@ -307,17 +309,17 @@ func saveFiles(request RequestStruct, fileType string) (err error) {
 
 	switch fileType {
 	case "m3u":
-		filesMap = Settings.Files.M3U
+		filesMap = cloneProviderMap(getSettingsFiles("m3u"))
 		newData = request.Files.M3U
 		indicator = "M"
 
 	case "hdhr":
-		filesMap = Settings.Files.HDHR
+		filesMap = cloneProviderMap(getSettingsFiles("hdhr"))
 		newData = request.Files.HDHR
 		indicator = "H"
 
 	case "xmltv":
-		filesMap = Settings.Files.XMLTV
+		filesMap = cloneProviderMap(getSettingsFiles("xmltv"))
 		newData = request.Files.XMLTV
 		indicator = "X"
 	}
@@ -332,11 +334,11 @@ func saveFiles(request RequestStruct, fileType string) (err error) {
 	var restoreSnapshot = func() {
 		switch fileType {
 		case "m3u":
-			Settings.Files.M3U = snapshot
+			setSettingsFiles("m3u", snapshot)
 		case "hdhr":
-			Settings.Files.HDHR = snapshot
+			setSettingsFiles("hdhr", snapshot)
 		case "xmltv":
-			Settings.Files.XMLTV = snapshot
+			setSettingsFiles("xmltv", snapshot)
 		}
 	}
 
@@ -373,13 +375,13 @@ func saveFiles(request RequestStruct, fileType string) (err error) {
 		switch fileType {
 
 		case "m3u":
-			Settings.Files.M3U = filesMap
+			setSettingsFiles("m3u", filesMap)
 
 		case "hdhr":
-			Settings.Files.HDHR = filesMap
+			setSettingsFiles("hdhr", filesMap)
 
 		case "xmltv":
-			Settings.Files.XMLTV = filesMap
+			setSettingsFiles("xmltv", filesMap)
 
 		}
 
@@ -389,6 +391,10 @@ func saveFiles(request RequestStruct, fileType string) (err error) {
 			reloadData = true
 			err = getProviderData(fileType, dataID)
 			delete(dataMap, "new")
+			// The download published its own clone (counters,
+			// last.update); adopt it so the next entry does not
+			// overwrite those updates with this stale clone.
+			filesMap = cloneProviderMap(getSettingsFiles(fileType))
 
 			if err != nil {
 				restoreSnapshot()
@@ -480,23 +486,23 @@ func removeProviderEntry(dataID, fileType string) string {
 	switch fileType {
 
 	case "m3u":
-		removeData = Settings.Files.M3U
 		fileExtension = ".m3u"
 
 	case "hdhr":
-		removeData = Settings.Files.HDHR
 		fileExtension = ".json"
 
 	case "xmltv":
-		removeData = Settings.Files.XMLTV
 		fileExtension = ".xml"
 	}
+
+	removeData = cloneProviderMap(getSettingsFiles(fileType))
 
 	if _, ok := removeData[dataID]; !ok {
 		return ""
 	}
 
 	delete(removeData, dataID)
+	setSettingsFiles(fileType, removeData)
 
 	// A dataID containing path separators must never turn the file
 	// removal into a traversal outside the data folder.
@@ -518,7 +524,11 @@ func saveFilter(request RequestStruct) (settings SettingsStruct, err error) {
 	defaultFilter.CaseSensitive = false
 	defaultFilter.LiveEvent = false
 
-	filterMap = Settings.Filter
+	// Clone-on-write (C6): mutating the live Settings.Filter map
+	// raced UI marshals of the same map.
+	settingsFilesMutex.RLock()
+	filterMap = jsonToMapInt64(mapToJSON(Settings.Filter))
+	settingsFilesMutex.RUnlock()
 	if filterMap == nil {
 		filterMap = make(map[int64]interface{})
 	}
@@ -542,7 +552,7 @@ func saveFilter(request RequestStruct) (settings SettingsStruct, err error) {
 
 		dataMap, ok := data.(map[string]interface{})
 		if !ok {
-			Settings.Filter = snapshot
+			setSettingsFilter(snapshot)
 			return settings, fmt.Errorf("saveFilter: filter %d is not an object", dataID)
 		}
 
@@ -568,7 +578,7 @@ func saveFilter(request RequestStruct) (settings SettingsStruct, err error) {
 				if len(filter) == 0 {
 
 					err = errors.New(getErrMsg(1014))
-					Settings.Filter = snapshot
+					setSettingsFilter(snapshot)
 					return settings, err
 				}
 
@@ -582,11 +592,11 @@ func saveFilter(request RequestStruct) (settings SettingsStruct, err error) {
 
 	}
 
-	Settings.Filter = filterMap
+	setSettingsFilter(filterMap)
 
 	err = saveSettings(Settings)
 	if err != nil {
-		Settings.Filter = snapshot
+		setSettingsFilter(snapshot)
 		return settings, err
 	}
 
@@ -619,6 +629,94 @@ func validateXEpgMapping(newMapping map[string]interface{}, existingCount int) e
 	return nil
 }
 
+// Published-Data snapshot helpers (C6). Writers build replacement
+// values locally and publish them with one short swap; readers copy
+// the map/slice header under the read lock and then work lock-free.
+// Channel entries are always replaced wholesale, never mutated in
+// place, so a shallow map copy is a stable snapshot.
+
+func snapshotXEPGChannels() map[string]interface{} {
+	dataMutex.RLock()
+	defer dataMutex.RUnlock()
+	snapshot := make(map[string]interface{}, len(Data.XEPG.Channels))
+	for id, channel := range Data.XEPG.Channels {
+		snapshot[id] = channel
+	}
+	return snapshot
+}
+
+func publishXEPGChannels(channels map[string]interface{}) {
+	dataMutex.Lock()
+	defer dataMutex.Unlock()
+	Data.XEPG.Channels = channels
+}
+
+func snapshotXMLTVMapping() map[string]interface{} {
+	dataMutex.RLock()
+	defer dataMutex.RUnlock()
+	snapshot := make(map[string]interface{}, len(Data.XMLTV.Mapping))
+	for file, mapping := range Data.XMLTV.Mapping {
+		snapshot[file] = mapping
+	}
+	return snapshot
+}
+
+func publishXMLTVMapping(mapping map[string]interface{}) {
+	dataMutex.Lock()
+	defer dataMutex.Unlock()
+	Data.XMLTV.Mapping = mapping
+}
+
+func snapshotStreamsActive() []interface{} {
+	dataMutex.RLock()
+	defer dataMutex.RUnlock()
+	return Data.Streams.Active
+}
+
+func snapshotStreamsInactive() []interface{} {
+	dataMutex.RLock()
+	defer dataMutex.RUnlock()
+	return Data.Streams.Inactive
+}
+
+func streamCounts() (active, all int) {
+	dataMutex.RLock()
+	defer dataMutex.RUnlock()
+	return len(Data.Streams.Active), len(Data.Streams.All)
+}
+
+func xepgCount() int64 {
+	dataMutex.RLock()
+	defer dataMutex.RUnlock()
+	return int64(Data.XEPG.XEPGCount)
+}
+
+// imagesCache/setImagesCache guard the cache pointer swap (C6):
+// builders replace it while guide/M3U generation reads it.
+func imagesCache() *imgcache.Cache {
+	dataMutex.RLock()
+	defer dataMutex.RUnlock()
+	return Data.Cache.Images
+}
+
+func setImagesCache(cache *imgcache.Cache) {
+	dataMutex.Lock()
+	defer dataMutex.Unlock()
+	Data.Cache.Images = cache
+}
+
+func resetXMLTVCache() {
+	xmltvCacheMutex.Lock()
+	defer xmltvCacheMutex.Unlock()
+	Data.Cache.XMLTV = make(map[string]XMLTV)
+}
+
+func snapshotFilter() []Filter {
+	dataMutex.RLock()
+	defer dataMutex.RUnlock()
+	return Data.Filter
+}
+
 // xepgRegenPending coalesces mapping saves that arrive while a deferred
 // regeneration is already running, so the last save is never lost (M38).
 var xepgRegenPending bool
@@ -630,7 +728,7 @@ func saveXEpgMapping(request RequestStruct) (err error) {
 	// into a throwaway copy (validating nothing, the mapping keys match
 	// no struct field) and wrote the raw request, so an absent/empty
 	// epgMapping wiped xepg.json (M38).
-	existingCount := len(Data.XEPG.Channels)
+	existingCount := len(snapshotXEPGChannels())
 	if existingCount == 0 {
 		if onDisk, err := loadJSONFileToMap(System.File.XEPG); err == nil {
 			existingCount = len(onDisk)
@@ -654,9 +752,11 @@ func saveXEpgMapping(request RequestStruct) (err error) {
 		}
 	}
 
-	Data.Cache.StreamingURLS = make(map[string]StreamInfo)
+	resetStreamingURLS()
 
-	Data.Cache.Images, err = imgcache.New(System.Folder.ImagesCache, fmt.Sprintf("%s://%s/images/", System.ServerProtocol.WEB, System.Domain), Settings.CacheImages)
+	var newImagesCache *imgcache.Cache
+	newImagesCache, err = imgcache.New(System.Folder.ImagesCache, fmt.Sprintf("%s://%s/images/", System.ServerProtocol.WEB, System.Domain), Settings.CacheImages)
+	setImagesCache(newImagesCache)
 	if err != nil {
 		ShowError(err, 0)
 	}
@@ -666,42 +766,57 @@ func saveXEpgMapping(request RequestStruct) (err error) {
 		return err
 	}
 
-	Data.XEPG.Channels = request.EpgMapping
+	publishXEPGChannels(request.EpgMapping)
 
 	var regenerate = func() {
-		System.ScanInProgress = 1
-		defer func() { System.ScanInProgress = 0 }()
+		beginScan()
+		defer endScan()
 		createXMLTVFile()
 		createM3UFile()
 		showInfo("XEPG:" + fmt.Sprintf("Ready to use"))
 	}
 
-	if System.ScanInProgress == 0 {
+	if !scanInProgress() {
 
 		regenerate()
 
 	} else {
 
 		// Wenn während des erstellen der Datanbank das Mapping erneut gespeichert wird, wird die Datenbank erst später erneut aktualisiert.
+		regenMutex.Lock()
 		xepgRegenPending = true
 
 		if System.BackgroundProcess == true {
+			regenMutex.Unlock()
 			return
 		}
 
 		System.BackgroundProcess = true
+		regenMutex.Unlock()
 
 		go func() {
 
-			defer func() { System.BackgroundProcess = false }()
+			defer func() {
+				regenMutex.Lock()
+				System.BackgroundProcess = false
+				regenMutex.Unlock()
+			}()
 
-			for xepgRegenPending {
+			for {
+				regenMutex.Lock()
+				pending := xepgRegenPending
+				regenMutex.Unlock()
+				if !pending {
+					break
+				}
 
-				for System.ScanInProgress != 0 {
+				for scanInProgress() {
 					time.Sleep(time.Duration(1) * time.Second)
 				}
 
+				regenMutex.Lock()
 				xepgRegenPending = false
+				regenMutex.Unlock()
 				regenerate()
 
 			}
@@ -811,7 +926,9 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 		return nextStep, err
 	}
 	var rollback = func() {
+		settingsFilesMutex.Lock()
 		Settings = snapshot
+		settingsFilesMutex.Unlock()
 	}
 
 	for key, value := range wizard {
@@ -854,12 +971,12 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 			switch key {
 
 			case "m3u":
-				filesMap = Settings.Files.M3U
+				filesMap = getSettingsFiles("m3u")
 				data["name"] = "M3U"
 				indicator = "M"
 
 			case "xmltv":
-				filesMap = Settings.Files.XMLTV
+				filesMap = getSettingsFiles("xmltv")
 				data["name"] = "XMLTV"
 				indicator = "X"
 
@@ -876,7 +993,7 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 
 			switch key {
 			case "m3u":
-				Settings.Files.M3U = filesMap
+				setSettingsFiles("m3u", filesMap)
 				nextStep = 3
 
 				err = getProviderData(key, dataID)
@@ -899,7 +1016,7 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 				}
 
 			case "xmltv":
-				Settings.Files.XMLTV = filesMap
+				setSettingsFiles("xmltv", filesMap)
 				nextStep = 10
 
 				err = getProviderData(key, dataID)
@@ -912,8 +1029,10 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 
 				}
 
+				// buildXEPG releases its own claim; the stray
+				// ScanInProgress reset that used to follow here
+				// could clear another scan's status.
 				buildXEPG(false)
-				System.ScanInProgress = 0
 
 			}
 
@@ -931,12 +1050,14 @@ func saveWizard(request RequestStruct) (nextStep int, err error) {
 }
 
 // Filterregeln erstellen
-func createFilterRules() (err error) {
+func createFilterRules() (filters []Filter, err error) {
 
-	Data.Filter = nil
 	var dataFilter Filter
 
-	for _, f := range Settings.Filter {
+	settingsFilesMutex.RLock()
+	filterSettings := Settings.Filter
+	settingsFilesMutex.RUnlock()
+	for _, f := range filterSettings {
 
 		var filter FilterStruct
 
@@ -956,7 +1077,7 @@ func createFilterRules() (err error) {
 			dataFilter.Rule = filter.Filter
 			dataFilter.Type = filter.Type
 
-			Data.Filter = append(Data.Filter, dataFilter)
+			filters = append(filters, dataFilter)
 
 		case "group-title":
 			if len(filter.Include) > 0 {
@@ -972,7 +1093,7 @@ func createFilterRules() (err error) {
 			dataFilter.Rule = fmt.Sprintf("%s%s%s", filter.Filter, include, exclude)
 			dataFilter.Type = filter.Type
 
-			Data.Filter = append(Data.Filter, dataFilter)
+			filters = append(filters, dataFilter)
 		}
 
 	}
@@ -983,24 +1104,28 @@ func createFilterRules() (err error) {
 // Datenbank für das DVR System erstellen
 func buildDatabaseDVR() (err error) {
 
-	System.ScanInProgress = 1
+	beginScan()
 	// Always release the flag, including on error paths: a stuck
 	// ScanInProgress silently disabled every later refresh (M39).
-	defer func() { System.ScanInProgress = 0 }()
+	defer endScan()
 
-	Data.Streams.All = make([]interface{}, 0, System.UnfilteredChannelLimit)
-	Data.Streams.Active = make([]interface{}, 0, System.UnfilteredChannelLimit)
-	Data.Streams.Inactive = make([]interface{}, 0, System.UnfilteredChannelLimit)
-	Data.Playlist.M3U.Groups.Text = []string{}
-	Data.Playlist.M3U.Groups.Value = []string{}
-	Data.StreamPreviewUI.Active = []string{}
-	Data.StreamPreviewUI.Inactive = []string{}
+	// Build into locals and publish once at the end (C6): readers
+	// (lineup, M3U, UI) keep seeing the previous complete lists
+	// during the rebuild instead of torn, half-appended slices,
+	// and a failed rebuild no longer zeroes the published data.
+	streamsAll := make([]interface{}, 0, System.UnfilteredChannelLimit)
+	streamsActive := make([]interface{}, 0, System.UnfilteredChannelLimit)
+	streamsInactive := make([]interface{}, 0, System.UnfilteredChannelLimit)
+	groupsText := []string{}
+	groupsValue := []string{}
+	previewActive := []string{}
+	previewInactive := []string{}
 
 	var availableFileTypes = []string{"m3u", "hdhr"}
 
 	var tmpGroupsM3U = make(map[string]int64)
 
-	err = createFilterRules()
+	filters, err := createFilterRules()
 	if err != nil {
 		return
 	}
@@ -1076,7 +1201,7 @@ func buildDatabaseDVR() (err error) {
 
 				}
 
-				Data.Streams.All = append(Data.Streams.All, stream)
+				streamsAll = append(streamsAll, stream)
 
 				// Neuer Filter ab Version 1.3.0
 				var preview string
@@ -1086,7 +1211,7 @@ func buildDatabaseDVR() (err error) {
 					status = true
 				} else {
 					var liveEvent bool
-					status, liveEvent = filterThisStream(stream)
+					status, liveEvent = filterThisStream(stream, filters)
 					s["liveEvent"] = strconv.FormatBool(liveEvent)
 				}
 
@@ -1104,12 +1229,12 @@ func buildDatabaseDVR() (err error) {
 				switch status {
 
 				case true:
-					Data.StreamPreviewUI.Active = append(Data.StreamPreviewUI.Active, preview)
-					Data.Streams.Active = append(Data.Streams.Active, stream)
+					previewActive = append(previewActive, preview)
+					streamsActive = append(streamsActive, stream)
 
 				case false:
-					Data.StreamPreviewUI.Inactive = append(Data.StreamPreviewUI.Inactive, preview)
-					Data.Streams.Inactive = append(Data.Streams.Inactive, stream)
+					previewInactive = append(previewInactive, preview)
+					streamsInactive = append(streamsInactive, stream)
 
 				}
 
@@ -1144,36 +1269,47 @@ func buildDatabaseDVR() (err error) {
 	for group, count := range tmpGroupsM3U {
 		var text = fmt.Sprintf("%s (%d)", group, count)
 		var value = fmt.Sprintf("%s", group)
-		Data.Playlist.M3U.Groups.Text = append(Data.Playlist.M3U.Groups.Text, text)
-		Data.Playlist.M3U.Groups.Value = append(Data.Playlist.M3U.Groups.Value, value)
+		groupsText = append(groupsText, text)
+		groupsValue = append(groupsValue, value)
 	}
 
-	sort.Strings(Data.Playlist.M3U.Groups.Text)
-	sort.Strings(Data.Playlist.M3U.Groups.Value)
+	sort.Strings(groupsText)
+	sort.Strings(groupsValue)
 
-	if len(Data.Streams.Active) == 0 && len(Data.Streams.All) <= System.UnfilteredChannelLimit && len(Settings.Filter) == 0 {
-		Data.Streams.Active = Data.Streams.All
-		Data.Streams.Inactive = make([]interface{}, 0)
+	if len(streamsActive) == 0 && len(streamsAll) <= System.UnfilteredChannelLimit && len(Settings.Filter) == 0 {
+		streamsActive = streamsAll
+		streamsInactive = make([]interface{}, 0)
 
-		Data.StreamPreviewUI.Active = Data.StreamPreviewUI.Inactive
-		Data.StreamPreviewUI.Inactive = []string{}
+		previewActive = previewInactive
+		previewInactive = []string{}
 
 	}
 
-	if len(Data.Streams.Active) > System.PlexChannelLimit {
+	if len(streamsActive) > System.PlexChannelLimit {
 		showWarning(2000)
 	}
 
-	if len(Settings.Filter) == 0 && len(Data.Streams.All) > System.UnfilteredChannelLimit {
+	if len(Settings.Filter) == 0 && len(streamsAll) > System.UnfilteredChannelLimit {
 		showWarning(2001)
 	}
 
-	showInfo(fmt.Sprintf("All streams:%d", len(Data.Streams.All)))
-	showInfo(fmt.Sprintf("Active streams:%d", len(Data.Streams.Active)))
-	showInfo(fmt.Sprintf("Filter:%d", len(Data.Filter)))
+	showInfo(fmt.Sprintf("All streams:%d", len(streamsAll)))
+	showInfo(fmt.Sprintf("Active streams:%d", len(streamsActive)))
+	showInfo(fmt.Sprintf("Filter:%d", len(filters)))
 
-	sort.Strings(Data.StreamPreviewUI.Active)
-	sort.Strings(Data.StreamPreviewUI.Inactive)
+	sort.Strings(previewActive)
+	sort.Strings(previewInactive)
+
+	dataMutex.Lock()
+	Data.Streams.All = streamsAll
+	Data.Streams.Active = streamsActive
+	Data.Streams.Inactive = streamsInactive
+	Data.Playlist.M3U.Groups.Text = groupsText
+	Data.Playlist.M3U.Groups.Value = groupsValue
+	Data.StreamPreviewUI.Active = previewActive
+	Data.StreamPreviewUI.Inactive = previewInactive
+	Data.Filter = filters
+	dataMutex.Unlock()
 
 	return
 }
@@ -1182,48 +1318,65 @@ func buildDatabaseDVR() (err error) {
 func getLocalProviderFiles(fileType string) (localFiles []string) {
 
 	var fileExtension string
-	var dataMap = make(map[string]interface{})
 
 	switch fileType {
-
 	case "m3u":
 		fileExtension = ".m3u"
-		dataMap = Settings.Files.M3U
-
 	case "hdhr":
 		fileExtension = ".json"
-		dataMap = Settings.Files.HDHR
-
 	case "xmltv":
 		fileExtension = ".xml"
-		dataMap = Settings.Files.XMLTV
-
 	}
 
-	for dataID := range dataMap {
+	settingsFilesMutex.RLock()
+	defer settingsFilesMutex.RUnlock()
+	for dataID := range getSettingsFilesLocked(fileType) {
 		localFiles = append(localFiles, System.Folder.Data+dataID+fileExtension)
 	}
 
 	return
 }
 
+// getSettingsFilesLocked returns the provider map; caller holds
+// settingsFilesMutex (read or write).
+func getSettingsFilesLocked(fileType string) map[string]interface{} {
+	switch fileType {
+	case "m3u":
+		return Settings.Files.M3U
+	case "hdhr":
+		return Settings.Files.HDHR
+	case "xmltv":
+		return Settings.Files.XMLTV
+	}
+	return nil
+}
+
+// cloneProviderMap deep-copies the two map levels writers mutate,
+// so a refresh can update counters on its clone and publish with
+// one swap instead of mutating entries stream admission reads.
+func cloneProviderMap(in map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(in))
+	for id, entry := range in {
+		if inner, ok := entry.(map[string]interface{}); ok {
+			copied := make(map[string]interface{}, len(inner))
+			for key, value := range inner {
+				copied[key] = value
+			}
+			out[id] = copied
+		} else {
+			out[id] = entry
+		}
+	}
+	return out
+}
+
 // Providerparameter anhand von dem Key ausgeben
 func getProviderParameter(id, fileType, key string) (s string) {
 
-	var dataMap = make(map[string]interface{})
+	settingsFilesMutex.RLock()
+	defer settingsFilesMutex.RUnlock()
 
-	switch fileType {
-	case "m3u":
-		dataMap = Settings.Files.M3U
-
-	case "hdhr":
-		dataMap = Settings.Files.HDHR
-
-	case "xmltv":
-		dataMap = Settings.Files.XMLTV
-	}
-
-	if data, ok := dataMap[id].(map[string]interface{}); ok {
+	if data, ok := getSettingsFilesLocked(fileType)[id].(map[string]interface{}); ok {
 
 		if v, ok := data[key].(string); ok {
 			s = v
@@ -1241,23 +1394,10 @@ func getProviderParameter(id, fileType, key string) (s string) {
 // Provider Statistiken Kompatibilität aktualisieren
 func setProviderCompatibility(id, fileType string, compatibility map[string]int) {
 
-	var dataMap = make(map[string]interface{})
-
-	switch fileType {
-	case "m3u":
-		dataMap = Settings.Files.M3U
-
-	case "hdhr":
-		dataMap = Settings.Files.HDHR
-
-	case "xmltv":
-		dataMap = Settings.Files.XMLTV
-	}
-
+	settingsFilesMutex.Lock()
+	dataMap := cloneProviderMap(getSettingsFilesLocked(fileType))
 	if data, ok := dataMap[id].(map[string]interface{}); ok {
-
 		data["compatibility"] = compatibility
-
 		switch fileType {
 		case "m3u":
 			Settings.Files.M3U = dataMap
@@ -1266,11 +1406,13 @@ func setProviderCompatibility(id, fileType string, compatibility map[string]int)
 		case "xmltv":
 			Settings.Files.XMLTV = dataMap
 		}
+		settingsFilesMutex.Unlock()
 
 		if err := saveSettings(Settings); err != nil {
 			ShowError(err, 0)
 		}
-
+		return
 	}
+	settingsFilesMutex.Unlock()
 
 }

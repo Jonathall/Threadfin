@@ -71,10 +71,7 @@ func maintenance() {
 
 			// A running scan defers the job to the next poll instead of
 			// dropping it: lastRun is only set once the job starts (M40).
-			systemMutex.Lock()
-			scanInProgress := System.ScanInProgress != 0
-			systemMutex.Unlock()
-			if scanInProgress {
+			if scanInProgress() {
 				continue
 			}
 

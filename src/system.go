@@ -279,6 +279,11 @@ func defaultTempPath() string {
 
 func saveSettings(settings SettingsStruct) (err error) {
 
+	// Serialize saves (C6): concurrent callers (provider refresh,
+	// DVR compatibility, UI) interleaved marshal/write/assign.
+	settingsSaveMutex.Lock()
+	defer settingsSaveMutex.Unlock()
+
 	// 0 is not offered by the UI (5-50) and means "unset"; a negative
 	// hand-edited value must never reach the backup rotation (M35).
 	if settings.BackupKeep < 1 {
@@ -321,7 +326,9 @@ func saveSettings(settings SettingsStruct) (err error) {
 		return
 	}
 
+	settingsFilesMutex.Lock()
 	Settings = settings
+	settingsFilesMutex.Unlock()
 
 	if System.Dev == true {
 		Settings.UUID = "2019-01-DEV-Threadfin!"
@@ -389,21 +396,58 @@ func setDeviceID() {
 	return
 }
 
+// copyStreamInfo deep-copies the backup pointers so callers can
+// trim or marshal the result without racing the cached entry.
+func copyStreamInfo(info StreamInfo) StreamInfo {
+	for _, slot := range []**BackupStream{&info.BackupChannel1, &info.BackupChannel2, &info.BackupChannel3} {
+		if *slot != nil {
+			backup := **slot
+			*slot = &backup
+		}
+	}
+	return info
+}
+
+// resetStreamingURLS clears the streaming URL cache under its lock
+// and returns the empty map to persist, so callers never marshal
+// the live map while stream requests insert into it (C6).
+func resetStreamingURLS() map[string]StreamInfo {
+	streamingURLsMutex.Lock()
+	defer streamingURLsMutex.Unlock()
+	Data.Cache.StreamingURLS = make(map[string]StreamInfo)
+	return Data.Cache.StreamingURLS
+}
+
+// snapshotStreamingURLS copies the cache for marshaling outside the
+// lock.
+func snapshotStreamingURLS() map[string]StreamInfo {
+	streamingURLsMutex.RLock()
+	defer streamingURLsMutex.RUnlock()
+	snapshot := make(map[string]StreamInfo, len(Data.Cache.StreamingURLS))
+	for id, info := range Data.Cache.StreamingURLS {
+		snapshot[id] = copyStreamInfo(info)
+	}
+	return snapshot
+}
+
 // Provider Streaming-URL zu Threadfin Streaming-URL konvertieren
 func createStreamingURL(streamingType, playlistID, channelNumber, channelName, url string, backup_channel_1 *BackupStream, backup_channel_2 *BackupStream, backup_channel_3 *BackupStream) (streamingURL string, err error) {
 
 	var streamInfo StreamInfo
 	var serverProtocol string
 
-	if len(Data.Cache.StreamingURLS) == 0 {
-		Data.Cache.StreamingURLS = make(map[string]StreamInfo)
-	}
-
 	var urlID = getMD5(fmt.Sprintf("%s-%s", playlistID, url))
 
+	// Get-or-create under the cache lock (C6): lineup generation
+	// inserts here while stream requests and resets touch the same
+	// map. Only the map access is locked; URL formatting below is
+	// outside.
+	streamingURLsMutex.Lock()
+	if Data.Cache.StreamingURLS == nil {
+		Data.Cache.StreamingURLS = make(map[string]StreamInfo)
+	}
 	if s, ok := Data.Cache.StreamingURLS[urlID]; ok {
-		streamInfo = s
-
+		streamInfo = copyStreamInfo(s)
 	} else {
 		streamInfo.URL = url
 		streamInfo.BackupChannel1 = backup_channel_1
@@ -414,9 +458,9 @@ func createStreamingURL(streamingType, playlistID, channelNumber, channelName, u
 		streamInfo.ChannelNumber = channelNumber
 		streamInfo.URLid = urlID
 
-		Data.Cache.StreamingURLS[urlID] = streamInfo
-
+		Data.Cache.StreamingURLS[urlID] = copyStreamInfo(streamInfo)
 	}
+	streamingURLsMutex.Unlock()
 
 	switch streamingType {
 
@@ -428,34 +472,56 @@ func createStreamingURL(streamingType, playlistID, channelNumber, channelName, u
 
 	}
 
+	systemMutex.Lock()
 	if Settings.ForceHttps {
 		if Settings.HttpsThreadfinDomain != "" {
 			serverProtocol = "https"
 			System.Domain = Settings.HttpsThreadfinDomain
 		}
 	}
+	domain := System.Domain
+	systemMutex.Unlock()
 
-	streamingURL = fmt.Sprintf("%s://%s/stream/%s", serverProtocol, System.Domain, streamInfo.URLid)
+	streamingURL = fmt.Sprintf("%s://%s/stream/%s", serverProtocol, domain, streamInfo.URLid)
 	return
 }
 
 func getStreamInfo(urlID string) (streamInfo StreamInfo, err error) {
 
-	if len(Data.Cache.StreamingURLS) == 0 {
+	streamingURLsMutex.RLock()
+	empty := len(Data.Cache.StreamingURLS) == 0
+	streamingURLsMutex.RUnlock()
 
+	if empty {
+		// Lazy load outside the lock, install only if still empty:
+		// a concurrent lineup build may have populated the cache
+		// meanwhile, and overwriting it would drop live entries.
 		tmp, err := loadJSONFileToMap(System.File.URLS)
 		if err != nil {
 			return streamInfo, err
 		}
 
-		err = json.Unmarshal([]byte(mapToJSON(tmp)), &Data.Cache.StreamingURLS)
+		var loaded map[string]StreamInfo
+		err = json.Unmarshal([]byte(mapToJSON(tmp)), &loaded)
 		if err != nil {
 			return streamInfo, err
 		}
 
+		streamingURLsMutex.Lock()
+		if len(Data.Cache.StreamingURLS) == 0 {
+			Data.Cache.StreamingURLS = loaded
+		}
+		streamingURLsMutex.Unlock()
 	}
 
-	if s, ok := Data.Cache.StreamingURLS[urlID]; ok {
+	streamingURLsMutex.RLock()
+	s, ok := Data.Cache.StreamingURLS[urlID]
+	if ok {
+		s = copyStreamInfo(s)
+	}
+	streamingURLsMutex.RUnlock()
+
+	if ok {
 		s.URL = strings.Trim(s.URL, "\r\n")
 		for _, backup := range []*BackupStream{s.BackupChannel1, s.BackupChannel2, s.BackupChannel3} {
 			if backup != nil {

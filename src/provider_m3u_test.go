@@ -234,13 +234,13 @@ func TestFilterThisStream(t *testing.T) {
 
 	// Condition containing a dot must be recognised.
 	Data.Filter = []Filter{{Type: "custom-filter", Rule: "Chan {5.1}"}}
-	if status, _ := filterThisStream(stream); !status {
+	if status, _ := filterThisStream(stream, Data.Filter); !status {
 		t.Error("dot condition {5.1} did not match")
 	}
 
 	// Trailing comma: empty key must not make the include trivially true.
 	Data.Filter = []Filter{{Type: "custom-filter", Rule: "Chan {ZZZ,}"}}
-	if status, _ := filterThisStream(stream); status {
+	if status, _ := filterThisStream(stream, Data.Filter); status {
 		t.Error("empty condition key made include trivially true")
 	}
 
@@ -249,16 +249,16 @@ func TestFilterThisStream(t *testing.T) {
 		{Type: "custom-filter", Rule: "NoMatch", LiveEvent: true},
 		{Type: "custom-filter", Rule: "Chan", LiveEvent: false},
 	}
-	if status, live := filterThisStream(stream); !status || live {
+	if status, live := filterThisStream(stream, Data.Filter); !status || live {
 		t.Errorf("status=%v live=%v, want true/false", status, live)
 	}
 	Data.Filter = []Filter{{Type: "custom-filter", Rule: "NoMatch", LiveEvent: true}}
-	if status, live := filterThisStream(stream); status || live {
+	if status, live := filterThisStream(stream, Data.Filter); status || live {
 		t.Errorf("non-match: status=%v live=%v, want false/false", status, live)
 	}
 
 	// Malformed stream value must not panic.
-	if status, live := filterThisStream("not a map"); status || live {
+	if status, live := filterThisStream("not a map", Data.Filter); status || live {
 		t.Error("non-map stream accepted")
 	}
 }

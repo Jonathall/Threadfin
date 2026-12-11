@@ -6,7 +6,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -37,8 +36,7 @@ func showInfo(str string) {
 		printLogOnScreen(logMsg, "info")
 
 		logMsg = strings.Replace(logMsg, " ", "&nbsp;", -1)
-		WebScreenLog.Log = append(WebScreenLog.Log, time.Now().Format("2006-01-02 15:04:05")+" "+logMsg)
-		logCleanUp()
+		appendWebLog(time.Now().Format("2006-01-02 15:04:05") + " " + logMsg)
 
 	}
 
@@ -56,7 +54,6 @@ func showDebug(str string, level int) {
 	var msg = strings.SplitN(str, ":", 2)
 	var length = len(msg[0])
 	var space string
-	var mutex = sync.RWMutex{}
 
 	if len(msg) == 2 {
 
@@ -69,11 +66,8 @@ func showDebug(str string, level int) {
 
 		printLogOnScreen(logMsg, "debug")
 
-		mutex.Lock()
 		logMsg = strings.Replace(logMsg, " ", "&nbsp;", -1)
-		WebScreenLog.Log = append(WebScreenLog.Log, time.Now().Format("2006-01-02 15:04:05")+" "+logMsg)
-		logCleanUp()
-		mutex.Unlock()
+		appendWebLog(time.Now().Format("2006-01-02 15:04:05") + " " + logMsg)
 
 	}
 
@@ -123,14 +117,10 @@ func showWarning(errCode int) {
 
 	var errMsg = getErrMsg(errCode)
 	var logMsg = fmt.Sprintf("[%s] [WARNING] %s", System.Name, errMsg)
-	var mutex = sync.RWMutex{}
 
 	printLogOnScreen(logMsg, "warning")
 
-	mutex.Lock()
-	WebScreenLog.Log = append(WebScreenLog.Log, time.Now().Format("2006-01-02 15:04:05")+" "+logMsg)
-	WebScreenLog.Warnings++
-	mutex.Unlock()
+	appendWebLog(time.Now().Format("2006-01-02 15:04:05") + " " + logMsg)
 
 	return
 }
@@ -138,17 +128,12 @@ func showWarning(errCode int) {
 // ShowError : Zeigt die Fehlermeldungen in der Konsole
 func ShowError(err error, errCode int) {
 
-	var mutex = sync.RWMutex{}
-
 	var errMsg = getErrMsg(errCode)
 	var logMsg = redactLogText(fmt.Sprintf("[%s] [ERROR] %s (%s) - EC: %d", System.Name, err, errMsg, errCode))
 
 	printLogOnScreen(logMsg, "error")
 
-	mutex.Lock()
-	WebScreenLog.Log = append(WebScreenLog.Log, time.Now().Format("2006-01-02 15:04:05")+" "+logMsg)
-	WebScreenLog.Errors++
-	mutex.Unlock()
+	appendWebLog(time.Now().Format("2006-01-02 15:04:05") + " " + logMsg)
 
 	return
 }
@@ -190,10 +175,31 @@ func printLogOnScreen(logMsg string, logType string) {
 
 }
 
+// logMutex (config.go) is the single lock for WebScreenLog and
+// System.Notification (C6). The old code used three different
+// protections for the same slice: infoMutex in showInfo, a fresh
+// local mutex per call in showDebug/showWarning/ShowError (excluding
+// nothing), and logMutex only inside logCleanUp — while the web UI
+// marshaled the slice and the notification map with no lock at all.
+// logMutex is a leaf lock: it is taken under Lock (buffer kill paths
+// log while holding it) and under systemMutex, and nothing taken
+// while holding logMutex acquires another lock.
+func appendWebLog(logMsg string) {
+	logMutex.Lock()
+	defer logMutex.Unlock()
+	WebScreenLog.Log = append(WebScreenLog.Log, logMsg)
+	trimWebLogLocked()
+}
+
 func logCleanUp() {
 	logMutex.Lock()
 	defer logMutex.Unlock()
+	trimWebLogLocked()
+}
 
+// trimWebLogLocked trims the log to Settings.LogEntriesRAM entries
+// and recounts warnings/errors. Caller must hold logMutex.
+func trimWebLogLocked() {
 	var logEntriesRAM = Settings.LogEntriesRAM
 	var logs = WebScreenLog.Log
 
@@ -219,8 +225,38 @@ func logCleanUp() {
 	}
 
 	WebScreenLog.Log = logs
+}
 
-	return
+// webLogSnapshot returns a copy of the web log state for marshaling
+// outside the lock.
+func webLogSnapshot() WebScreenLogStruct {
+	logMutex.Lock()
+	defer logMutex.Unlock()
+	snapshot := WebScreenLog
+	snapshot.Log = append([]string(nil), WebScreenLog.Log...)
+	return snapshot
+}
+
+// notificationSnapshot returns a copy of the notification map for
+// marshaling outside the lock (concurrent map iteration/write while
+// addNotification runs is a fatal error).
+func notificationSnapshot() map[string]Notification {
+	logMutex.Lock()
+	defer logMutex.Unlock()
+	snapshot := make(map[string]Notification, len(System.Notification))
+	for key, notification := range System.Notification {
+		snapshot[key] = notification
+	}
+	return snapshot
+}
+
+// resetWebLog clears the web log under logMutex.
+func resetWebLog() {
+	logMutex.Lock()
+	defer logMutex.Unlock()
+	WebScreenLog.Log = make([]string, 0)
+	WebScreenLog.Errors = 0
+	WebScreenLog.Warnings = 0
 }
 
 // Fehlercodes
@@ -415,6 +451,9 @@ func addNotification(notification Notification) (err error) {
 	if len(notification.Headline) == 0 {
 		notification.Headline = strings.ToUpper(notification.Type)
 	}
+
+	logMutex.Lock()
+	defer logMutex.Unlock()
 
 	if len(System.Notification) == 0 {
 		System.Notification = make(map[string]Notification)

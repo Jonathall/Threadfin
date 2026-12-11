@@ -49,7 +49,7 @@ var (
 )
 
 // Streams filtern
-func filterThisStream(s interface{}) (status bool, liveEvent bool) {
+func filterThisStream(s interface{}, filters []Filter) (status bool, liveEvent bool) {
 
 	status = false
 	stream, ok := s.(map[string]string)
@@ -57,7 +57,7 @@ func filterThisStream(s interface{}) (status bool, liveEvent bool) {
 		return false, false
 	}
 
-	for _, filter := range Data.Filter {
+	for _, filter := range filters {
 
 		if filter.Rule == "" {
 			continue
@@ -199,7 +199,7 @@ func checkConditions(streamValues, conditions, coType string) (status bool) {
 // Threadfin M3U Datei erstellen
 func buildM3U(groups []string) (m3u string, err error) {
 
-	var imgc = Data.Cache.Images
+	var imgc = imagesCache()
 	// Preserve every active channel as a distinct entry by iteration order, not keyed by number
 	type channelEntry struct {
 		idx int
@@ -208,8 +208,12 @@ func buildM3U(groups []string) (m3u string, err error) {
 	var entries []channelEntry
 
 	// Build a map of group -> expectedCount from Data.Playlist.M3U.Groups.Text (format: "Group (N)")
+	dataMutex.RLock()
+	groupsText := Data.Playlist.M3U.Groups.Text
+	dataMutex.RUnlock()
+	channels := snapshotXEPGChannels()
 	expectedGroupCount := make(map[string]int)
-	for _, label := range Data.Playlist.M3U.Groups.Text {
+	for _, label := range groupsText {
 		// label example: "nfl (42)"
 		open := strings.LastIndex(label, " (")
 		close := strings.LastIndex(label, ")")
@@ -224,7 +228,7 @@ func buildM3U(groups []string) (m3u string, err error) {
 
 	// Count deactivated channels per group
 	deactivatedPerGroup := make(map[string]int)
-	for _, dxc := range Data.XEPG.Channels {
+	for _, dxc := range channels {
 		var ch XEPGChannelStruct
 		if err := json.Unmarshal([]byte(mapToJSON(dxc)), &ch); err == nil {
 			group := ch.XGroupTitle
@@ -234,20 +238,20 @@ func buildM3U(groups []string) (m3u string, err error) {
 			if group == "" {
 				group = ch.GroupTitle
 			}
-			if !ch.XActive || ch.XHideChannel {
+			if !ch.XActive || ch.XHideChannel || channelInQuarantine(ch) {
 				deactivatedPerGroup[group] = deactivatedPerGroup[group] + 1
 			}
 		}
 	}
 
-	for _, dxc := range Data.XEPG.Channels {
+	for _, dxc := range channels {
 		var xepgChannel XEPGChannelStruct
 		err := json.Unmarshal([]byte(mapToJSON(dxc)), &xepgChannel)
 		if err == nil {
 			if xepgChannel.TvgName == "" {
 				xepgChannel.TvgName = xepgChannel.Name
 			}
-			if xepgChannel.XActive && !xepgChannel.XHideChannel {
+			if xepgChannel.XActive && !xepgChannel.XHideChannel && !channelInQuarantine(xepgChannel) {
 				if len(groups) > 0 {
 
 					if indexOfString(xepgChannel.XGroupTitle, groups) == -1 {
